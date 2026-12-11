@@ -2,6 +2,8 @@
 
 Compare releases across multiple Git repositories. ReleaseDiff reads two manifests, checks commit ancestry in local repositories, and reports which commits entered or left each component.
 
+**[Open the interactive live demo](https://gnichet5.github.io/releaseDiff/)** to explore all nine release comparisons in your browser and check whether `v3` restored the stable `v1` release—no local installation required.
+
 ## Did the fix restore the stable release?
 
 An online store deploys v2. Customers report trouble checking out. The team rolls back the API in v3 while shipping two admin changes. A single repository log answers only part of the incident review.
@@ -272,7 +274,7 @@ After installing ReleaseDiff and preparing the demo, append a report to the job 
   run: releasediff compare v2.json v3.json --format markdown >> "$GITHUB_STEP_SUMMARY"
 ```
 
-The [manual workflow](.github/workflows/demo.yml) generates fixtures, verifies both verdicts and uploads the offline HTML. [CI](.github/workflows/ci.yml) covers Windows and Ubuntu with Python 3.11 and 3.14.
+The [demo workflow](.github/workflows/demo.yml) generates fixtures, verifies both verdicts, uploads the offline HTML and deploys the [public demo](https://gnichet5.github.io/releaseDiff/) to GitHub Pages. [CI](.github/workflows/ci.yml) covers Windows and Ubuntu with Python 3.11 and 3.14, including isolated verification of the built wheel.
 
 ## Development
 
@@ -288,4 +290,4 @@ ruff check .
 
 Version 1 supports SHA-1 Git histories and matches components by name. A rename appears as removal and addition. Equivalent changes with different commit IDs can produce different histories. The demo is a fixed scenario. Use the CLI for your own manifests.
 
-Next steps include release packaging, a public demo and a documented release process. Future work could add machine-readable schema documentation and explicit component rename mapping.
+Future work could add machine-readable schema documentation, SHA-256 Git repository support and explicit component rename mapping.
