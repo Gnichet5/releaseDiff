@@ -1,0 +1,61 @@
+name: Demonstração
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: pages
+  cancel-in-progress: false
+jobs:
+  demo:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+      - run: python -m pip install .
+      - run: python examples/generate_demo.py demo
+      - name: Conferir vereditos e registrar comparações
+        working-directory: demo
+        shell: bash
+        run: |
+          check_release() {
+            releasediff compare "$1.json" v3.json --format json > "$1-result.json"
+            python -c 'import json, sys; r = json.load(open(sys.argv[1])); v, c = r["verdict"], r["evidence_complete"]; sys.exit(0 if v == sys.argv[2] and c is True else f"{v}:{c}")' "$1-result.json" "$2"
+            releasediff compare "$1.json" v3.json --format markdown >> "$GITHUB_STEP_SUMMARY"
+            echo >> "$GITHUB_STEP_SUMMARY"
+          }
+          check_release v2 MIXED_ROLLBACK
+          check_release v1 FORWARD
+      - name: Preparar diretório público do Pages
+        shell: bash
+        run: |
+          mkdir -p _site
+          cp demo/index.html _site/index.html
+      - uses: actions/upload-artifact@v6
+        with:
+          name: releasediff-demo
+          path: _site/index.html
+          if-no-files-found: error
+      - if: github.ref == 'refs/heads/master'
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: _site
+  deploy:
+    needs: demo
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v5

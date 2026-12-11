@@ -1,0 +1,16 @@
+.venv/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+
+/demo/
+/repos/
+/dist/
+/build/
+/evidence/
+/SHA256SUMS.txt
+/ReleaseDiff-Task-*-Evidencias.zip
+.env
+.env.*
+*.whl

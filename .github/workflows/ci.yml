@@ -1,0 +1,110 @@
+name: CI
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python: ["3.11", "3.14"]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m pip install ".[dev]"
+      - run: python -m pip check
+      - run: pytest -q
+      - run: ruff check .
+      - run: rm -rf dist && python -m pip wheel --no-deps . -w dist
+        shell: bash
+      - name: Verify built wheel in isolated environment
+        shell: bash
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          import shutil
+          import subprocess
+          import tempfile
+          import venv
+          from pathlib import Path
+
+          checkout = Path.cwd().resolve()
+          wheels = list((checkout / "dist").glob("releasediff-*.whl"))
+          assert len(wheels) == 1, f"Expected 1 built wheel, got {wheels}"
+          wheel = wheels[0]
+
+          env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+          with tempfile.TemporaryDirectory() as tmp:
+              ext = Path(tmp).resolve()
+              assert checkout not in ext.parents and ext != checkout
+              venv_dir = ext / "wheel-venv"
+              venv.EnvBuilder(with_pip=True).create(venv_dir)
+              bin_dir = venv_dir / ("Scripts" if os.name == "nt" else "bin")
+              py = bin_dir / ("python.exe" if os.name == "nt" else "python")
+
+              subprocess.run(
+                  [str(py), "-m", "pip", "install", "--no-deps", str(wheel)],
+                  cwd=ext,
+                  env=env,
+                  check=True,
+              )
+              cli = Path(shutil.which("releasediff", path=str(bin_dir)) or "")
+              assert cli.is_file(), f"Missing CLI executable in {bin_dir}"
+
+              subprocess.run([str(py), "-m", "pip", "check"], cwd=ext, env=env, check=True)
+              probe = (
+                  "import importlib.metadata as m, pathlib, releasediff, sys; "
+                  "ver = m.version('releasediff'); "
+                  "loc = pathlib.Path(releasediff.__file__).resolve(); "
+                  "vroot = pathlib.Path(sys.argv[1]).resolve(); "
+                  "pkgs = {(d.metadata['Name'] or '').lower() for d in m.distributions()}; "
+                  "assert ver == '0.1.0', ver; "
+                  "assert vroot in loc.parents and 'site-packages' in loc.parts, loc; "
+                  "assert 'pytest' not in pkgs, pkgs; "
+                  "print(ver, loc)"
+              )
+              subprocess.run([str(py), "-c", probe, str(venv_dir)], cwd=ext, env=env, check=True)
+
+              demo_dir = ext / "demo"
+              subprocess.run(
+                  [str(py), str(checkout / "examples" / "generate_demo.py"), str(demo_dir)],
+                  cwd=ext,
+                  env=env,
+                  check=True,
+              )
+              proc = subprocess.run(
+                  [
+                      str(cli),
+                      "compare",
+                      str(demo_dir / "v2.json"),
+                      str(demo_dir / "v3.json"),
+                      "--repos-dir",
+                      str(demo_dir / "repos"),
+                      "--format",
+                      "json",
+                  ],
+                  cwd=ext,
+                  env=env,
+                  capture_output=True,
+                  text=True,
+                  encoding="utf-8",
+                  check=False,
+              )
+              assert proc.returncode == 0 and not proc.stderr, (proc.returncode, proc.stderr)
+              report = json.loads(proc.stdout)
+              assert report["verdict"] == "MIXED_ROLLBACK", report["verdict"]
+              assert report["evidence_complete"] is True, report
+          PY
+      - if: matrix.os == 'ubuntu-latest' && matrix.python == '3.14'
+        uses: actions/upload-artifact@v6
+        with:
+          name: releasediff-wheel
+          path: dist/releasediff-*.whl
+          if-no-files-found: error
