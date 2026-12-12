@@ -137,14 +137,18 @@ def _matches_migration_dir(path: str, dirs: tuple[str, ...]) -> bool:
 def _inspect_migrations(
     repo: Path, exited: tuple[git.Commit, ...], dirs: tuple[str, ...]
 ) -> MigrationRisk:
+    if not exited:
+        return MigrationRisk("COMPLETE")
+    paths_by_sha, errors_by_sha = git.commits_changed_paths(
+        repo, tuple(commit.sha for commit in exited)
+    )
     findings: list[MigrationFinding] = []
     errors: list[str] = []
     for commit in exited:
-        try:
-            changed = git.commit_changed_paths(repo, commit.sha)
-        except git.GitError as exc:
-            errors.append(f"{commit.sha[:12]}: {exc}")
+        if commit.sha in errors_by_sha:
+            errors.append(f"{commit.sha[:12]}: {errors_by_sha[commit.sha]}")
             continue
+        changed = paths_by_sha.get(commit.sha, ())
         matched = tuple(sorted({p for p in changed if _matches_migration_dir(p, dirs)}))
         if matched:
             findings.append(MigrationFinding(commit.sha, matched))

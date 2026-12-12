@@ -1,7 +1,10 @@
 import json
 import runpy
+import shlex
+import shutil
 import subprocess
 import sys
+import sysconfig
 from itertools import product
 from pathlib import Path
 
@@ -21,15 +24,21 @@ def generate(output):
 
 
 def repo_commits(repo_dir: Path) -> list[str]:
-    out = subprocess.run(
-        ["git", "log", "--reverse", "--format=%H"],
+    cmd = ["git", "log", "--reverse", "--format=%H"]
+    proc = subprocess.run(
+        cmd,
         cwd=repo_dir,
-        check=True,
+        check=False,
         capture_output=True,
         text=True,
         encoding="utf-8",
-    ).stdout
-    return out.splitlines()
+    )
+    if proc.returncode != 0:
+        raise AssertionError(
+            f"git log failed: command={cmd!r} cwd={repo_dir} "
+            f"returncode={proc.returncode} stderr={proc.stderr.strip()!r}"
+        )
+    return proc.stdout.splitlines()
 
 
 @pytest.fixture(scope="module")
@@ -265,3 +274,59 @@ def test_v01_shas_preserved_and_migration_scenario(demo):
         ],
         "state": "COMPLETE",
     }
+
+
+def test_repo_commits_diagnostic_on_failure(tmp_path):
+    not_a_repo = tmp_path / "broken_repo_dir"
+    not_a_repo.mkdir()
+    with pytest.raises(AssertionError) as exc_info:
+        repo_commits(not_a_repo)
+    msg = str(exc_info.value)
+    assert "['git', 'log', '--reverse', '--format=%H']" in msg
+    assert str(not_a_repo) in msg
+    assert "returncode=128" in msg
+    assert "stderr=" in msg
+
+
+def test_all_18_combinations_and_copyable_commands(demo):
+    exe = shutil.which("releasediff", path=sysconfig.get_path("scripts"))
+    assert exe, 'Instale o projeto com pip install -e ".[dev]"'
+
+    page = (demo / "index.html").read_text(encoding="utf-8")
+    checkout_embedded = embedded(page)
+    migration_embedded = embedded_migration(page)
+    assert len(checkout_embedded) + len(migration_embedded) == 18
+
+    # Execute all 18 copyable terminal commands from inside demo/ as instructed in the UI hint.
+    for base, target in product(("v1", "v2", "v3"), repeat=2):
+        key = f"{base}-{target}"
+        copyable = f"releasediff compare {base}.json {target}.json"
+        argv = [exe, *shlex.split(copyable)[1:], "--format", "json"]
+        proc = subprocess.run(
+            argv,
+            cwd=demo,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        assert proc.returncode == 0 and proc.stderr == ""
+        assert json.loads(proc.stdout) == checkout_embedded[key]
+
+    for base, target in product(("a", "b", "c"), repeat=2):
+        key = f"{base}-{target}"
+        copyable = (
+            f"releasediff compare migration/{base}.json migration/{target}.json "
+            "--repos-dir migration/repos"
+        )
+        argv = [exe, *shlex.split(copyable)[1:], "--format", "json"]
+        proc = subprocess.run(
+            argv,
+            cwd=demo,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        assert proc.returncode == 0 and proc.stderr == ""
+        assert json.loads(proc.stdout) == migration_embedded[key]

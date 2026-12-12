@@ -554,31 +554,40 @@ def test_special_characters_in_migration_filenames(repo):
     assert html.unescape(md).count("migrations/2026 12\\tstep\\n01_|_<script>.sql") == 1
 
 
-def test_partial_query_failure_preserves_proven_findings_and_verdict(
-    repo, tmp_path, monkeypatch, capsys
+def test_five_commits_missing_intermediate_tree_isolates_failure_and_redacts_path(
+    repo, tmp_path, capsys
 ):
-    a = repo.commit("a", "base\n")
-    b = add_file(repo, "migrations/001_first.sql", "SELECT 1;\n", "first mig")
-    c = add_file(repo, "migrations/002_second.sql", "SELECT 2;\n", "second mig")
-    d = add_file(repo, "migrations/003_third.sql", "SELECT 3;\n", "third mig")
+    disposable_dir = tmp_path / "secret_disposable_5_checkout"
+    disposable_dir.mkdir()
+    disp = type(repo)(disposable_dir)
+    disp.git("init", "--template=", "--object-format=sha1", "-b", "main")
 
-    admin_dir = tmp_path / "admin"
-    repo.git("init", "--template=", "--object-format=sha1", "-b", "main", str(admin_dir))
+    # 5 commits with 5 distinct root trees: c1 -> c2 -> c3 -> c4 -> c5
+    c1 = add_file(disp, "app.py", "v = 1\n", "c1 baseline")
+    c2 = add_file(disp, "migrations/001_before.sql", "CREATE TABLE before_t;\n", "c2 mig before")
+    c3 = add_file(disp, "migrations/002_middle.sql", "CREATE TABLE middle_t;\n", "c3 mig middle")
+    disp.git("rm", "migrations/002_middle.sql")
+    c4 = add_file(disp, "app.py", "v = 4\n", "c4 app after middle")
+    c5 = add_file(disp, "migrations/003_after.sql", "CREATE TABLE after_t;\n", "c5 mig after")
+
+    trees = [disp.git("rev-parse", f"{sha}^{{tree}}") for sha in (c1, c2, c3, c4, c5)]
+    assert len(set(trees)) == 5
+
+    # Remove ONLY the intermediate root tree t3 in the disposable repository.
+    t3 = trees[2]
+    t3_obj = disposable_dir / ".git" / "objects" / t3[:2] / t3[2:]
+    assert t3_obj.is_file()
+    t3_obj.chmod(0o666)
+    t3_obj.unlink()
+
+    admin_dir = tmp_path / "admin_sibling"
+    disp.git("init", "--template=", "--object-format=sha1", "-b", "main", str(admin_dir))
     admin = type(repo)(admin_dir)
     adm0 = admin.commit("adm0", "1\n")
     adm1 = admin.commit("adm1", "2\n")
 
-    write_manifest(tmp_path / "from.json", "from", api=d, admin=adm0)
-    write_manifest(tmp_path / "to.json", "to", api=a, admin=adm1)
-
-    real_changed = git.commit_changed_paths
-
-    def flaky_changed_paths(checkout: Path, sha: str) -> tuple[str, ...]:
-        if sha == c:
-            raise git.GitError("simulated object corruption on middle commit")
-        return real_changed(checkout, sha)
-
-    monkeypatch.setattr(git, "commit_changed_paths", flaky_changed_paths)
+    write_manifest(tmp_path / "from.json", "from", api=c5, admin=adm0)
+    write_manifest(tmp_path / "to.json", "to", api=c1, admin=adm1)
 
     code = cli_main(
         [
@@ -586,7 +595,7 @@ def test_partial_query_failure_preserves_proven_findings_and_verdict(
             str(tmp_path / "from.json"),
             str(tmp_path / "to.json"),
             "--repo",
-            f"api={repo.path}",
+            f"api={disposable_dir}",
             "--repo",
             f"admin={admin.path}",
             "--format",
@@ -595,7 +604,8 @@ def test_partial_query_failure_preserves_proven_findings_and_verdict(
     )
     out = capsys.readouterr()
     assert code == 0 and out.err == ""
-    report = json.loads(out.out)
+    json_text = out.out
+    report = json.loads(json_text)
     assert report["verdict"] == "MIXED_ROLLBACK"
     assert report["evidence_complete"] is True
 
@@ -607,23 +617,114 @@ def test_partial_query_failure_preserves_proven_findings_and_verdict(
         "state": "NOT_APPLICABLE",
     }
     assert api_comp["state"] == "ROLLBACK"
+    assert [item["sha"] for item in api_comp["exited"]] == [c2, c3, c4, c5]
+    assert api_comp["diff_stat"]
     assert api_comp["migration_risk"]["state"] == "INCOMPLETE"
-    assert c[:12] in api_comp["migration_risk"]["error"]
+    assert c3[:12] in api_comp["migration_risk"]["error"]
+    assert c4[:12] in api_comp["migration_risk"]["error"]
+    # Findings proven before (c2) and after (c5) the missing intermediate tree are retained.
     assert api_comp["migration_risk"]["findings"] == [
-        {"paths": ["migrations/001_first.sql"], "sha": b},
-        {"paths": ["migrations/003_third.sql"], "sha": d},
+        {"paths": ["migrations/001_before.sql"], "sha": c2},
+        {"paths": ["migrations/003_after.sql"], "sha": c5},
     ]
 
     result_obj = compare_manifests(
         load_manifest(tmp_path / "from.json"),
         load_manifest(tmp_path / "to.json"),
-        {"api": repo.path, "admin": admin.path},
+        {"api": disposable_dir, "admin": admin.path},
     )
-    for rendered in (render_terminal(result_obj), html.unescape(render_markdown(result_obj))):
-        assert "Confira o schema do banco antes de concluir o rollback." in rendered
-        assert f"Commit que saiu: {b[:12]} · migrations/001_first.sql" in rendered
-        assert f"Commit que saiu: {d[:12]} · migrations/003_third.sql" in rendered
-        assert "Inspeção de migrações incompleta (INCOMPLETE)" in rendered
+    term_text = render_terminal(result_obj)
+    md_text = render_markdown(result_obj)
+
+    for human in (term_text, html.unescape(md_text)):
+        assert "Evidência: completa (apenas topologia; inspeção de migrações incompleta)" in human
+        assert "Confira o schema do banco antes de concluir o rollback." in human
+        assert f"Commit que saiu: {c2[:12]} · migrations/001_before.sql" in human
+        assert f"Commit que saiu: {c5[:12]} · migrations/003_after.sql" in human
+        assert "Inspeção de migrações incompleta (INCOMPLETE" in human
+
+    # Never leak the absolute checkout path in any shareable report format.
+    forbidden_fragments = {
+        str(disposable_dir),
+        disposable_dir.as_posix(),
+        str(disposable_dir.resolve()),
+        disposable_dir.resolve().as_posix(),
+        "secret_disposable_5_checkout",
+    }
+    for shareable in (json_text, term_text, md_text):
+        for fragment in forbidden_fragments:
+            assert fragment not in shareable
+
+
+def test_batched_inspection_empty_commits_and_process_scaling(repo, monkeypatch):
+    c0 = repo.commit("c0", "init\n")
+    # Build > 1 batch (300 commits) via fast-import including empty commits and migrations.
+    n_commits = 300
+    chunks: list[bytes] = []
+    base_tree = repo.git("rev-parse", f"{c0}^{{tree}}")
+    prev_sha = c0
+    for i in range(1, n_commits + 1):
+        ts = 1_760_000_000 + i
+        subj = f"step {i}".encode()
+        chunks.append(
+            f"commit refs/heads/main\nmark :{i}\n"
+            f"author Test <t@example.invalid> {ts} +0000\n"
+            f"committer Test <t@example.invalid> {ts} +0000\n"
+            f"data {len(subj)}\n".encode()
+            + subj
+            + b"\n"
+        )
+        if i == 1:
+            chunks.append(f"from {prev_sha}\n".encode())
+        else:
+            chunks.append(f"from :{i - 1}\n".encode())
+        if i % 15 == 0:
+            # Empty commit (no file modifications, identical tree to parent!)
+            pass
+        elif i % 10 == 0:
+            payload = f"SELECT {i};\n".encode()
+            chunks.append(
+                f"M 100644 inline migrations/{i:04d}.sql\ndata {len(payload)}\n".encode()
+                + payload
+                + b"\n"
+            )
+        else:
+            payload = f"v = {i}\n".encode()
+            chunks.append(
+                f"M 100644 inline file.txt\ndata {len(payload)}\n".encode()
+                + payload
+                + b"\n"
+            )
+        chunks.append(b"\n")
+    chunks.append(b"done\n")
+    _git_bytes_raw(repo.path, "fast-import", "--quiet", "--done", stdin=b"".join(chunks))
+    repo.git("checkout", "-q", "-f", "main")
+    tip = repo.git("rev-parse", "HEAD")
+    assert base_tree != repo.git("rev-parse", f"{tip}^{{tree}}")
+
+    git_calls = 0
+    real_run = subprocess.run
+
+    def counting_run(cmd, *args, **kwargs):
+        nonlocal git_calls
+        if isinstance(cmd, (list, tuple)) and cmd and cmd[0] == "git":
+            git_calls += 1
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", counting_run)
+    res = compare_manifests(
+        mem_manifest("tip", api=tip),
+        mem_manifest("c0", api=c0),
+        {"api": repo.path},
+    )
+    (comp,) = res.components
+    assert comp.state == "ROLLBACK"
+    assert len(comp.exited) == n_commits
+    assert comp.migration_risk.state == "COMPLETE"
+    expected_mig = sum(1 for i in range(1, n_commits + 1) if i % 15 != 0 and i % 10 == 0)
+    assert len(comp.migration_risk.findings) == expected_mig
+    # 300 commits in batches of 256 -> 2 batches (7 topological + 6 batch = 13 Git processes, vs 1,207 unbatched).
+    assert git_calls <= 20
 
 
 def test_existing_releases_fixture_verdicts_and_migration_states(releases):

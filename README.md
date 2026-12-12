@@ -79,7 +79,9 @@ By default, ReleaseDiff watches four repository-root-relative directories:
 - `alembic/versions/`
 - `db/migrate/`
 
-Matching respects strict directory boundaries (`migrations_backup/` and a root file named `migrations` are distinct from `migrations/`). Passing `--migration-dir PATH` (repeatable) replaces these four defaults for that invocation. Additions, edits, deletions, and both source and destination paths of renames are checked—even if only one side of a rename falls inside an observed directory—using NUL-delimited Git output so paths containing spaces, tabs or newlines are preserved.
+Matching respects strict directory boundaries (`migrations_backup/` and a root file named `migrations` are distinct from `migrations/`). Passing `--migration-dir PATH` (repeatable) replaces these four defaults for that invocation. Additions, edits, deletions, and both source and destination paths of renames are checked—even if only one side of a rename falls inside an observed directory. Git path streams are read as raw bytes, split on NUL (`\0`) before reversible `surrogateescape` UTF-8 decoding, and inspected in bounded stdin batches (`git cat-file --batch` and `git diff-tree --stdin`) without normalizing `\r`, `\n`, `\r\n` or literal backslashes.
+
+In JSON reports, path strings preserve exact decoded identity: non-UTF-8 raw bytes (such as `0xff`) are escaped by Python's JSON encoder as lone surrogates (e.g. `\udcff`), which round-trip losslessly in Python (`json.loads` + `.encode('utf-8', 'surrogateescape')`), though strict RFC 8259 parsers outside Python may reject or replace unpaired surrogates. In terminal and Markdown reports, control characters, raw non-UTF-8 bytes and literal backslashes are rendered distinctly on a single line (`\\`, `\r`, `\n`, `\t`, `\xHH`, `\uHHHH`).
 
 ### First-parent rule for merges and root commits
 
@@ -324,7 +326,7 @@ Top-level `evidence_complete` and CLI exit codes `0`/`1`/`2` describe the topolo
 | `INCOMPLETE` | Uncertainty remains: either the component itself is `INDETERMINATE`, or a per-commit diff query failed (`error` records the failure while any already-proven `findings`, the topological `verdict`, and sibling components are preserved). |
 | `NOT_APPLICABLE` | Out of scope: `ADDED`, `REMOVED`, `UNCHANGED` and `FORWARD` components have no `exited` commits. |
 
-In terminal and Markdown reports (including `$GITHUB_STEP_SUMMARY`), components with `findings` display the schema alert and each `Commit que saiu: <sha> · <path>`, and components with `INCOMPLETE` display an explicit incomplete-inspection notice.
+In terminal and Markdown reports (including `$GITHUB_STEP_SUMMARY`), components with `findings` display the schema alert and each `Commit que saiu: <sha> · <path>`, components with `INCOMPLETE` display an explicit incomplete-inspection notice (with local checkout paths redacted), and when `evidence_complete` is `true` alongside an `INCOMPLETE` migration inspection, the report header explicitly clarifies that completeness applies only to topology (`Evidência: completa (apenas topologia; inspeção de migrações incompleta)`).
 
 ### Shallow clones
 
@@ -364,6 +366,7 @@ From the checkout root in an active virtual environment, run the following comma
 python -m pip install -e ".[dev]"
 pytest -q
 ruff check .
+python examples/benchmark_rollbacks.py --commits 10 100 500 1000 --runs 3
 ```
 
 ## Limits and roadmap

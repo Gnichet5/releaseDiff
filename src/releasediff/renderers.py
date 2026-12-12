@@ -55,7 +55,12 @@ def _heading(r: ComparisonResult) -> tuple[str, str]:
         f"{_release(r.base_release_id, r.base_manifest_type)} → "
         f"{_release(r.target_release_id, r.target_manifest_type)}"
     )
-    evidence = "completa" if r.evidence_complete else "incompleta"
+    if not r.evidence_complete:
+        evidence = "incompleta"
+    elif any(c.migration_risk.state == "INCOMPLETE" for c in r.components):
+        evidence = "completa (apenas topologia; inspeção de migrações incompleta)"
+    else:
+        evidence = "completa"
     return releases, f"Veredito: {r.verdict} ({_VERDICTS[r.verdict]}) · Evidência: {evidence}"
 
 
@@ -98,7 +103,10 @@ def _migration_lines(c: ComponentResult):
                 yield f"Commit que saiu: {finding.sha[:12]} · {format_display_path(path)}"
     if risk.state == "INCOMPLETE":
         if risk.error:
-            yield f"Inspeção de migrações incompleta (INCOMPLETE) — {risk.error}"
+            yield (
+                "Inspeção de migrações incompleta (INCOMPLETE; "
+                f"evidência completa refere-se apenas à topologia) — {risk.error}"
+            )
         else:
             yield (
                 "Inspeção de migrações incompleta (INCOMPLETE) — "
