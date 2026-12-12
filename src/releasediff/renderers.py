@@ -2,6 +2,7 @@
 
 import json
 import re
+import unicodedata
 from dataclasses import asdict
 
 from .engine import ComparisonResult, ComponentResult
@@ -58,6 +59,33 @@ def _heading(r: ComparisonResult) -> tuple[str, str]:
     return releases, f"Veredito: {r.verdict} ({_VERDICTS[r.verdict]}) · Evidência: {evidence}"
 
 
+def format_display_path(path: str) -> str:
+    """Represent controls, raw bytes, and backslashes legibly and distinctly on one line."""
+    out: list[str] = []
+    for ch in path:
+        code = ord(ch)
+        if ch == "\\":
+            out.append("\\\\")
+        elif ch == "\n":
+            out.append("\\n")
+        elif ch == "\r":
+            out.append("\\r")
+        elif ch == "\t":
+            out.append("\\t")
+        elif 0xDC80 <= code <= 0xDCFF:
+            out.append(f"\\x{code - 0xDC00:02x}")
+        elif code < 0x20 or code == 0x7F:
+            out.append(f"\\x{code:02x}")
+        elif unicodedata.category(ch).startswith("C"):
+            if code <= 0xFFFF:
+                out.append(f"\\u{code:04x}")
+            else:
+                out.append(f"\\U{code:08x}")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
 def _migration_lines(c: ComponentResult):
     risk = c.migration_risk
     if risk.findings:
@@ -67,7 +95,7 @@ def _migration_lines(c: ComponentResult):
             yield "Confira o schema do banco: commits que saíram tocaram migrações."
         for finding in risk.findings:
             for path in finding.paths:
-                yield f"Commit que saiu: {finding.sha[:12]} · {path}"
+                yield f"Commit que saiu: {finding.sha[:12]} · {format_display_path(path)}"
     if risk.state == "INCOMPLETE":
         if risk.error:
             yield f"Inspeção de migrações incompleta (INCOMPLETE) — {risk.error}"

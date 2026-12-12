@@ -256,7 +256,7 @@ def test_directory_boundaries_repeatable_override_and_python_api(repo, tmp_path)
         "--migration-dir",
         "./sql/changes/",
         "--migration-dir",
-        str(Path("ops") / "ddl"),
+        "ops/ddl",
         "--format",
         "json",
     )
@@ -268,6 +268,16 @@ def test_directory_boundaries_repeatable_override_and_python_api(repo, tmp_path)
         {"paths": ["sql/changes/V1__init.sql"], "sha": c_custom1},
         {"paths": ["ops/ddl/002_idx.sql"], "sha": c_custom2},
     ]
+
+    api_path_obj = compare_manifests(
+        mem_manifest("tip", api=c_custom2),
+        mem_manifest("base", api=a),
+        {"api": repo.path},
+        migration_dirs=[Path("ops") / "ddl"],
+    )
+    assert api_path_obj.components[0].migration_risk.findings == (
+        MigrationFinding(c_custom2, ("ops/ddl/002_idx.sql",)),
+    )
 
     # Python API guard against passing a single str instead of a sequence.
     with pytest.raises(TypeError):
@@ -537,11 +547,11 @@ def test_special_characters_in_migration_filenames(repo):
     }
 
     term = render_terminal(result)
-    assert "migrations/2026 12\tstep 01_|_<script>.sql" in term
+    assert "migrations/2026 12\\tstep\\n01_|_<script>.sql" in term
 
     md = render_markdown(result)
     assert "<script>" not in md
-    assert html.unescape(md).count("migrations/2026 12\tstep 01_|_<script>.sql") == 1
+    assert html.unescape(md).count("migrations/2026 12\\tstep\\n01_|_<script>.sql") == 1
 
 
 def test_partial_query_failure_preserves_proven_findings_and_verdict(
@@ -670,3 +680,254 @@ def test_out_of_scope_component_states(repo):
         "removed": ("REMOVED", "NOT_APPLICABLE", ()),
         "same": ("UNCHANGED", "NOT_APPLICABLE", ()),
     }
+
+
+def _git_bytes_raw(repo_path: Path, *args: str, stdin: bytes = b"") -> bytes:
+    proc = subprocess.run(
+        ["git", *args],
+        cwd=repo_path,
+        input=stdin,
+        capture_output=True,
+        check=True,
+    )
+    return proc.stdout
+
+
+def _mktree_entries(repo_path: Path, entries: list[tuple[bytes, str, bytes]]) -> str:
+    payload = b"".join(
+        mode + b" " + obj_sha.encode("ascii") + b"\t" + name + b"\x00"
+        for mode, obj_sha, name in entries
+    )
+    return _git_bytes_raw(repo_path, "mktree", "-z", stdin=payload).decode("ascii").strip()
+
+
+def _unformat_rendered_path(rendered: str) -> bytes:
+    out = bytearray()
+    i = 0
+    n = len(rendered)
+    while i < n:
+        ch = rendered[i]
+        if ch != "\\":
+            out.extend(ch.encode("utf-8"))
+            i += 1
+            continue
+        assert i + 1 < n, f"Trailing backslash in {rendered!r}"
+        nxt = rendered[i + 1]
+        if nxt == "\\":
+            out.append(0x5C)
+            i += 2
+        elif nxt == "n":
+            out.append(0x0A)
+            i += 2
+        elif nxt == "r":
+            out.append(0x0D)
+            i += 2
+        elif nxt == "t":
+            out.append(0x09)
+            i += 2
+        elif nxt == "x":
+            out.append(int(rendered[i + 2 : i + 4], 16))
+            i += 4
+        elif nxt == "u":
+            out.extend(chr(int(rendered[i + 2 : i + 6], 16)).encode("utf-8"))
+            i += 6
+        elif nxt == "U":
+            out.extend(chr(int(rendered[i + 2 : i + 10], 16)).encode("utf-8"))
+            i += 10
+        else:
+            raise AssertionError(f"Unknown escape \\{nxt} in {rendered!r}")
+    return bytes(out)
+
+
+def test_cr_lf_crlf_distinct_migration_paths_in_same_commit(repo):
+    parent = repo.commit("base", "v0\n")
+    parent_tree = repo.git("rev-parse", f"{parent}^{{tree}}")
+    base_ls = _git_bytes_raw(repo.path, "ls-tree", "-z", parent_tree)
+
+    blob = (
+        _git_bytes_raw(repo.path, "hash-object", "-w", "--stdin", stdin=b"SELECT 1;\n")
+        .decode("ascii")
+        .strip()
+    )
+    mig_tree = _mktree_entries(
+        repo.path,
+        [
+            (b"100644 blob", blob, b"a\rb.sql"),
+            (b"100644 blob", blob, b"a\nb.sql"),
+            (b"100644 blob", blob, b"a\r\nb.sql"),
+        ],
+    )
+    root_tree = (
+        _git_bytes_raw(
+            repo.path,
+            "mktree",
+            "-z",
+            stdin=base_ls + f"040000 tree {mig_tree}\tmigrations\0".encode("ascii"),
+        )
+        .decode("ascii")
+        .strip()
+    )
+    tip = repo.git("commit-tree", root_tree, "-p", parent, "-m", "add cr, lf, and crlf files")
+
+    result = compare_manifests(
+        mem_manifest("tip", api=tip),
+        mem_manifest("parent", api=parent),
+        {"api": repo.path},
+    )
+    (comp,) = result.components
+    assert comp.state == "ROLLBACK"
+    assert comp.migration_risk.state == "COMPLETE"
+    assert len(comp.migration_risk.findings) == 1
+    finding = comp.migration_risk.findings[0]
+    raw_paths = {p.encode("utf-8", errors="surrogateescape") for p in finding.paths}
+    assert len(finding.paths) == 3
+    assert raw_paths == {
+        b"migrations/a\rb.sql",
+        b"migrations/a\nb.sql",
+        b"migrations/a\r\nb.sql",
+    }
+
+
+def test_migration_dir_containing_cr_in_api_and_cli(repo, tmp_path):
+    parent = repo.commit("base", "v0\n")
+    parent_tree = repo.git("rev-parse", f"{parent}^{{tree}}")
+    base_ls = _git_bytes_raw(repo.path, "ls-tree", "-z", parent_tree)
+
+    blob = (
+        _git_bytes_raw(repo.path, "hash-object", "-w", "--stdin", stdin=b"CREATE TABLE t;\n")
+        .decode("ascii")
+        .strip()
+    )
+    sub_tree = _mktree_entries(repo.path, [(b"100644 blob", blob, b"file.sql")])
+    root_tree = (
+        _git_bytes_raw(
+            repo.path,
+            "mktree",
+            "-z",
+            stdin=base_ls
+            + b"040000 tree "
+            + sub_tree.encode("ascii")
+            + b"\tcustom\rdir\x00",
+        )
+        .decode("ascii")
+        .strip()
+    )
+    tip = repo.git("commit-tree", root_tree, "-p", parent, "-m", "add custom CR dir migration")
+
+    expected_path = "custom\rdir/file.sql"
+    api_res = compare_manifests(
+        mem_manifest("tip", api=tip),
+        mem_manifest("parent", api=parent),
+        {"api": repo.path},
+        migration_dirs=["custom\rdir"],
+    )
+    assert api_res.components[0].migration_risk.state == "COMPLETE"
+    assert api_res.components[0].migration_risk.findings == (
+        MigrationFinding(tip, (expected_path,)),
+    )
+
+    write_manifest(tmp_path / "tip.json", "tip", api=tip)
+    write_manifest(tmp_path / "parent.json", "parent", api=parent)
+    exe = shutil.which("releasediff", path=sysconfig.get_path("scripts"))
+    assert exe
+    proc = subprocess.run(
+        [
+            exe,
+            "compare",
+            "tip.json",
+            "parent.json",
+            "--repo",
+            f"api={repo.path}",
+            "--migration-dir",
+            "custom\rdir",
+            "--format",
+            "json",
+        ],
+        cwd=tmp_path,
+        capture_output=True,
+        check=False,
+    )
+    assert proc.returncode == 0 and proc.stderr == b""
+    cli_data = json.loads(proc.stdout.decode("utf-8"))
+    assert cli_data["components"][0]["migration_risk"] == {
+        "error": None,
+        "findings": [{"paths": [expected_path], "sha": tip}],
+        "state": "COMPLETE",
+    }
+
+
+def test_raw_0xff_backslash_n_sha_like_markdown_and_round_trip(repo):
+    parent = repo.commit("base", "v0\n")
+    parent_tree = repo.git("rev-parse", f"{parent}^{{tree}}")
+    base_ls = _git_bytes_raw(repo.path, "ls-tree", "-z", parent_tree)
+
+    blob = (
+        _git_bytes_raw(repo.path, "hash-object", "-w", "--stdin", stdin=b"SELECT 42;\n")
+        .decode("ascii")
+        .strip()
+    )
+    raw_leafs = [
+        b"bad_\xff_byte.sql",
+        b"with\ttab.sql",
+        b"literal\\backslash.sql",
+        b"literal\\n_vs_newline.sql",
+        b"real\n_vs_newline.sql",
+        b"deadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+        b":100644 100644 " + (b"a" * 40) + b" " + (b"b" * 40) + b" M",
+        b"spaces and [md](x) | `code` *bold* _em_ <script>.sql",
+    ]
+    mig_tree = _mktree_entries(
+        repo.path, [(b"100644 blob", blob, leaf) for leaf in raw_leafs]
+    )
+    root_tree = (
+        _git_bytes_raw(
+            repo.path,
+            "mktree",
+            "-z",
+            stdin=base_ls + f"040000 tree {mig_tree}\tmigrations\0".encode("ascii"),
+        )
+        .decode("ascii")
+        .strip()
+    )
+    tip = repo.git("commit-tree", root_tree, "-p", parent, "-m", "edge-case byte names")
+
+    result = compare_manifests(
+        mem_manifest("tip", api=tip),
+        mem_manifest("parent", api=parent),
+        {"api": repo.path},
+    )
+    expected_bytes = {b"migrations/" + leaf for leaf in raw_leafs}
+
+    # 1) JSON round-trip in Python (including \udcff surrogateescape for 0xff)
+    raw_json = render_json(result)
+    assert "\\udcff" in raw_json
+    decoded_json = json.loads(raw_json)
+    json_paths = decoded_json["components"][0]["migration_risk"]["findings"][0]["paths"]
+    assert {p.encode("utf-8", errors="surrogateescape") for p in json_paths} == expected_bytes
+
+    # 2) Terminal presentation: no injected lines, distinct \n vs \\n, reversible round-trip
+    term = render_terminal(result)
+    term_commit_lines = [
+        line.strip() for line in term.splitlines() if "Commit que saiu:" in line
+    ]
+    assert len(term_commit_lines) == len(raw_leafs)
+    term_rendered_paths = [line.split(" · ", 1)[1] for line in term_commit_lines]
+    assert "migrations/literal\\\\n_vs_newline.sql" in term_rendered_paths
+    assert "migrations/real\\n_vs_newline.sql" in term_rendered_paths
+    assert "migrations/bad_\\xff_byte.sql" in term_rendered_paths
+    assert "migrations/with\\ttab.sql" in term_rendered_paths
+    assert {_unformat_rendered_path(p) for p in term_rendered_paths} == expected_bytes
+
+    # 3) Markdown presentation: GFM safe (<script> escaped), no injected lines, reversible round-trip
+    md = render_markdown(result)
+    assert "<script>" not in md
+    md_commit_lines = [
+        line for line in md.splitlines() if "Commit que saiu:" in line
+    ]
+    assert len(md_commit_lines) == len(raw_leafs)
+    md_rendered_paths = [
+        html.unescape(line.removeprefix("- ")).split(" · ", 1)[1]
+        for line in md_commit_lines
+    ]
+    assert md_rendered_paths == term_rendered_paths
+    assert {_unformat_rendered_path(p) for p in md_rendered_paths} == expected_bytes

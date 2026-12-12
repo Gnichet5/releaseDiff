@@ -25,11 +25,8 @@ def _sha(value: str) -> str:
     return value.lower()
 
 
-def _git(
-    repo: Path, *args: str, input_text: str = "", allowed: tuple[int, ...] = (0,)
-) -> subprocess.CompletedProcess[str]:
-    # Pin the gitdir (also accepts worktree gitfiles). Never discover a parent
-    # repository, inherit a caller's object store, or fetch missing objects.
+def _git_env() -> dict[str, str]:
+    # Never discover a parent repository, inherit a caller's object store, or fetch missing objects.
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     env.update(
         LC_ALL="C",
@@ -41,12 +38,43 @@ def _git(
         GIT_OPTIONAL_LOCKS="0",
         GIT_NO_REPLACE_OBJECTS="1",
     )
+    return env
+
+
+def _git_bytes(
+    repo: Path,
+    *args: str,
+    input_bytes: bytes = b"",
+    allowed: tuple[int, ...] = (0,),
+) -> subprocess.CompletedProcess[bytes]:
     command = ["git", "--git-dir=.git", *args]
     try:
         result = subprocess.run(
             command,
             cwd=repo,
-            env=env,
+            env=_git_env(),
+            input=input_bytes,
+            capture_output=True,
+            check=False,
+        )
+    except OSError as exc:
+        raise GitError(f"{repo}: {args[0]}: {exc}") from exc
+    if result.returncode not in allowed:
+        err = result.stderr.decode("utf-8", errors="replace").strip()
+        raise GitError(f"{repo}: {args[0]} exited {result.returncode}: {err}")
+    return result
+
+
+def _git(
+    repo: Path, *args: str, input_text: str = "", allowed: tuple[int, ...] = (0,)
+) -> subprocess.CompletedProcess[str]:
+    # Pin the gitdir (also accepts worktree gitfiles).
+    command = ["git", "--git-dir=.git", *args]
+    try:
+        result = subprocess.run(
+            command,
+            cwd=repo,
+            env=_git_env(),
             input=input_text,
             capture_output=True,
             text=True,
@@ -155,9 +183,8 @@ def diff_stat(repo: Path, base: str, target: str) -> str:
 def commit_changed_paths(repo: Path, sha: str) -> tuple[str, ...]:
     """Paths touched by sha relative to its true first parent (or empty tree for a real root).
 
-    Reads raw commit headers so shallow-grafted boundaries are never mistaken for root
-    commits, and disables rename collapsing with NUL delimiters so additions, edits,
-    deletions, both endpoints of renames, and control characters in paths are preserved.
+    Reads path output as raw bytes, splits by NUL before reversible surrogateescape
+    decoding so CR, LF, CRLF, backslashes, and arbitrary non-UTF-8 bytes remain intact.
     """
     sha = _sha(sha)
     if not has_commit(repo, sha):
@@ -174,7 +201,7 @@ def commit_changed_paths(repo: Path, sha: str) -> tuple[str, ...]:
         reference = parents[0]
         if not has_commit(repo, reference):
             raise GitError(f"{repo}: missing first parent {reference} for {sha}")
-    output = _git(
+    raw = _git_bytes(
         repo,
         "diff-tree",
         "-r",
@@ -189,20 +216,13 @@ def commit_changed_paths(repo: Path, sha: str) -> tuple[str, ...]:
         sha,
         "--",
     ).stdout
-    paths = output.removesuffix("\0").split("\0") if output else []
-    return tuple(dict.fromkeys(paths))
+    raw_paths = raw.removesuffix(b"\x00").split(b"\x00") if raw else []
+    decoded = (item.decode("utf-8", errors="surrogateescape") for item in raw_paths)
+    return tuple(dict.fromkeys(decoded))
 
 
 def history_complete(repo: Path, base: str, target: str) -> bool:
-    """Prove exclusive commits and best common ancestors in a shallow checkout.
-
-    A one-sided frontier can hide exclusive commits. Even a shared frontier
-    can hide a path to an apparently exclusive commit, or an ancestry link
-    between multiple visible merge bases. Prove each exclusive commit (and,
-    when more than one visible merge base exists, each such base) strictly
-    descends from every shared frontier: acyclicity then rules out a hidden
-    path back to it. Frontiers unreachable from both tips are irrelevant.
-    """
+    """Prove exclusive commits and best common ancestors in a shallow checkout."""
     base, target = _sha(base), _sha(target)
     filename = _git(repo, "rev-parse", "--git-path", "shallow").stdout.rstrip("\n")
     try:

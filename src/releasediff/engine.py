@@ -91,19 +91,23 @@ class ComparisonResult:
 def normalize_migration_dir(value: str | Path) -> str:
     """Normalize a repository-relative migration directory without touching host disk."""
     if isinstance(value, Path):
-        raw = str(value)
+        if value.is_absolute() or value.drive or str(value).startswith(("/", "\\")):
+            raise ValueError(
+                f"migration directory must be relative to repository root: {value!r}"
+            )
+        raw = value.as_posix()
     elif isinstance(value, str):
         raw = value
     else:
         raise TypeError("migration directory must be a str or Path")
     if not raw or not raw.strip():
         raise ValueError("migration directory must be a non-empty relative path")
-    if raw.startswith(("/", "\\")) or re.match(r"^[A-Za-z]:", raw):
+    if raw.startswith(("/", "\\")) or re.match(r"^[A-Za-z]:[/\\]", raw) or re.fullmatch(r"[A-Za-z]:", raw):
         raise ValueError(
             f"migration directory must be relative to repository root: {raw!r}"
         )
     parts: list[str] = []
-    for part in raw.replace("\\", "/").split("/"):
+    for part in raw.split("/"):
         if part in ("", "."):
             continue
         if part == "..":
