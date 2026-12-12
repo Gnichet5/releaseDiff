@@ -1,0 +1,672 @@
+import html
+import json
+import shutil
+import subprocess
+import sysconfig
+from pathlib import Path
+
+import pytest
+
+from releasediff import git_ops as git
+from releasediff.cli import main as cli_main
+from releasediff.engine import MigrationFinding, compare_manifests
+from releasediff.manifest import ComponentSpec, ReleaseManifest, load_manifest
+from releasediff.renderers import render_json, render_markdown, render_terminal
+
+
+def run_cli(folder, *args):
+    exe = shutil.which("releasediff", path=sysconfig.get_path("scripts"))
+    assert exe, 'Instale o projeto com pip install -e ".[dev]"'
+    return subprocess.run(
+        [exe, *args],
+        cwd=folder,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+
+
+def write_manifest(path, release_id, **components):
+    payload = {
+        "schema_version": 1,
+        "release_id": release_id,
+        "manifest_type": "deploy",
+        "created_at": "2026-12-10T12:00:00Z",
+        "components": {name: {"commit": sha} for name, sha in components.items()},
+    }
+    path.write_text(json.dumps(payload), encoding="utf-8", newline="\n")
+
+
+def mem_manifest(release_id="r", **components):
+    return ReleaseManifest(
+        1,
+        release_id,
+        "deploy",
+        "2026-12-10T12:00:00Z",
+        tuple(ComponentSpec(name, sha) for name, sha in components.items()),
+    )
+
+
+def add_file(repo, rel_path: str, content: str, subject: str) -> str:
+    full = repo.path / rel_path
+    full.parent.mkdir(parents=True, exist_ok=True)
+    full.write_text(content, encoding="utf-8", newline="\n")
+    repo.git("add", rel_path)
+    repo.git("commit", "-m", subject)
+    return repo.git("rev-parse", "HEAD")
+
+
+def test_rollback_identical_trees_laravel_migration(repo, tmp_path):
+    a = repo.commit("feat: baseline checkout", "ok\n")
+
+    mig_rel = "database/migrations/2026_12_10_add_payment_status.php"
+    b = add_file(
+        repo,
+        mig_rel,
+        "<?php\n// add payment_status\n",
+        "feat(db): add payment status migration",
+    )
+
+    repo.git("rm", mig_rel)
+    repo.git("commit", "-m", "chore(db): remove migration file after squashing")
+    c = repo.git("rev-parse", "HEAD")
+
+    assert repo.git("rev-parse", f"{a}^{{tree}}") == repo.git("rev-parse", f"{c}^{{tree}}")
+
+    write_manifest(tmp_path / "c.json", "c", api=c)
+    write_manifest(tmp_path / "a.json", "a", api=a)
+
+    json_proc = run_cli(
+        tmp_path,
+        "compare",
+        "c.json",
+        "a.json",
+        "--repo",
+        f"api={repo.path}",
+        "--format",
+        "json",
+    )
+    assert json_proc.returncode == 0 and json_proc.stderr == ""
+    report = json.loads(json_proc.stdout)
+    assert report["verdict"] == "CLEAN_ROLLBACK"
+    assert report["evidence_complete"] is True
+    (api_comp,) = report["components"]
+    assert api_comp["state"] == "ROLLBACK"
+    assert api_comp["diff_stat"] == ""
+    assert [item["sha"] for item in api_comp["exited"]] == [b, c]
+    assert api_comp["migration_risk"] == {
+        "error": None,
+        "findings": [
+            {"paths": [mig_rel], "sha": b},
+            {"paths": [mig_rel], "sha": c},
+        ],
+        "state": "COMPLETE",
+    }
+
+    term_proc = run_cli(
+        tmp_path, "compare", "c.json", "a.json", "--repo", f"api={repo.path}"
+    )
+    assert term_proc.returncode == 0 and term_proc.stderr == ""
+    assert "api — voltou (ROLLBACK)" in term_proc.stdout
+    assert "Confira o schema do banco antes de concluir o rollback." in term_proc.stdout
+    assert f"Commit que saiu: {b[:12]} · {mig_rel}" in term_proc.stdout
+    assert f"Commit que saiu: {c[:12]} · {mig_rel}" in term_proc.stdout
+
+    md_proc = run_cli(
+        tmp_path,
+        "compare",
+        "c.json",
+        "a.json",
+        "--repo",
+        f"api={repo.path}",
+        "--format",
+        "markdown",
+    )
+    assert md_proc.returncode == 0 and md_proc.stderr == ""
+    rendered_md = html.unescape(md_proc.stdout)
+    assert "Confira o schema do banco antes de concluir o rollback." in rendered_md
+    assert f"Commit que saiu: {b[:12]} · {mig_rel}" in rendered_md
+    assert f"Commit que saiu: {c[:12]} · {mig_rel}" in rendered_md
+
+
+def test_diverged_migration_entered_vs_exited(repo, tmp_path):
+    common = repo.commit("root", "base\n")
+
+    left = add_file(repo, "src/app.py", "print('left')\n", "feat: app change only")
+
+    repo.git("checkout", "-q", "-b", "right-branch", common)
+    mig_path = "alembic/versions/20261210_01_add_orders.py"
+    right = add_file(repo, mig_path, "revision = '01'\n", "feat(db): alembic revision")
+
+    write_manifest(tmp_path / "left.json", "left", api=left)
+    write_manifest(tmp_path / "right.json", "right", api=right)
+
+    # 1) left -> right: migration is ONLY in entered; exited has no migration.
+    entered_only = run_cli(
+        tmp_path,
+        "compare",
+        "left.json",
+        "right.json",
+        "--repo",
+        f"api={repo.path}",
+        "--format",
+        "json",
+    )
+    assert entered_only.returncode == 0
+    r1 = json.loads(entered_only.stdout)
+    assert r1["verdict"] == "DIVERGED" and r1["evidence_complete"] is True
+    (comp1,) = r1["components"]
+    assert comp1["state"] == "DIVERGED"
+    assert [c["sha"] for c in comp1["entered"]] == [right]
+    assert [c["sha"] for c in comp1["exited"]] == [left]
+    assert comp1["migration_risk"] == {
+        "error": None,
+        "findings": [],
+        "state": "COMPLETE",
+    }
+    term1 = run_cli(
+        tmp_path, "compare", "left.json", "right.json", "--repo", f"api={repo.path}"
+    )
+    assert "Confira o schema do banco" not in term1.stdout
+    assert "Commit que saiu:" not in term1.stdout
+
+    # 2) right -> left: migration IS in exited.
+    in_exited = run_cli(
+        tmp_path,
+        "compare",
+        "right.json",
+        "left.json",
+        "--repo",
+        f"api={repo.path}",
+        "--format",
+        "json",
+    )
+    assert in_exited.returncode == 0
+    r2 = json.loads(in_exited.stdout)
+    assert r2["verdict"] == "DIVERGED" and r2["evidence_complete"] is True
+    (comp2,) = r2["components"]
+    assert comp2["state"] == "DIVERGED"
+    assert comp2["migration_risk"] == {
+        "error": None,
+        "findings": [{"paths": [mig_path], "sha": right}],
+        "state": "COMPLETE",
+    }
+    term2 = run_cli(
+        tmp_path, "compare", "right.json", "left.json", "--repo", f"api={repo.path}"
+    )
+    assert "Confira o schema do banco" in term2.stdout
+    assert f"Commit que saiu: {right[:12]} · {mig_path}" in term2.stdout
+
+
+def test_directory_boundaries_repeatable_override_and_python_api(repo, tmp_path):
+    a = repo.commit("base", "init\n")
+    # Lookalike directory and root file named 'migrations' must NOT match 'migrations/'.
+    add_file(repo, "migrations_backup/001_old.sql", "SELECT 1;\n", "backup dir")
+    add_file(repo, "migrations", "not a directory\n", "root file named migrations")
+    add_file(repo, "services/api/migrations/001_nested.sql", "SELECT 1;\n", "nested")
+    b_clean = repo.git("rev-parse", "HEAD")
+
+    clean_res = compare_manifests(
+        mem_manifest("b", api=b_clean),
+        mem_manifest("a", api=a),
+        {"api": repo.path},
+    )
+    assert clean_res.components[0].migration_risk.state == "COMPLETE"
+    assert clean_res.components[0].migration_risk.findings == ()
+
+    # Now touch default db/migrate/ AND two custom directories.
+    repo.git("rm", "migrations")
+    repo.git("commit", "-m", "remove root file named migrations")
+    c_default = add_file(
+        repo, "db/migrate/20261210_create_invoices.rb", "class CreateInvoices; end\n", "rails mig"
+    )
+    c_custom1 = add_file(repo, "sql/changes/V1__init.sql", "CREATE TABLE t;\n", "flyway")
+    c_custom2 = add_file(repo, "ops/ddl/002_idx.sql", "CREATE INDEX i;\n", "ops ddl")
+
+    write_manifest(tmp_path / "tip.json", "tip", api=c_custom2)
+    write_manifest(tmp_path / "base.json", "base", api=a)
+
+    # Default invocation detects ONLY db/migrate/..., ignoring sql/changes and ops/ddl.
+    default_proc = run_cli(
+        tmp_path,
+        "compare",
+        "tip.json",
+        "base.json",
+        "--repo",
+        f"api={repo.path}",
+        "--format",
+        "json",
+    )
+    default_findings = json.loads(default_proc.stdout)["components"][0]["migration_risk"][
+        "findings"
+    ]
+    assert default_findings == [
+        {"paths": ["db/migrate/20261210_create_invoices.rb"], "sha": c_default}
+    ]
+
+    # Repeatable --migration-dir replaces defaults for that invocation.
+    override_proc = run_cli(
+        tmp_path,
+        "compare",
+        "tip.json",
+        "base.json",
+        "--repo",
+        f"api={repo.path}",
+        "--migration-dir",
+        "./sql/changes/",
+        "--migration-dir",
+        str(Path("ops") / "ddl"),
+        "--format",
+        "json",
+    )
+    assert override_proc.returncode == 0
+    override_findings = json.loads(override_proc.stdout)["components"][0]["migration_risk"][
+        "findings"
+    ]
+    assert override_findings == [
+        {"paths": ["sql/changes/V1__init.sql"], "sha": c_custom1},
+        {"paths": ["ops/ddl/002_idx.sql"], "sha": c_custom2},
+    ]
+
+    # Python API guard against passing a single str instead of a sequence.
+    with pytest.raises(TypeError):
+        compare_manifests(
+            mem_manifest("tip", api=c_custom2),
+            mem_manifest("base", api=a),
+            {"api": repo.path},
+            migration_dirs="sql/changes",  # type: ignore[arg-type]
+        )
+
+
+@pytest.mark.parametrize(
+    "bad_dir",
+    ["", "   ", ".", "./", "/", "/migrations", "../migrations", "db/../migrations", "C:/mig"],
+)
+def test_invalid_migration_dir_cli(tmp_path, bad_dir):
+    write_manifest(tmp_path / "a.json", "a", api="1" * 40)
+    proc = run_cli(
+        tmp_path, "compare", "a.json", "a.json", "--migration-dir", bad_dir
+    )
+    assert proc.returncode == 1 and proc.stdout == "" and "--migration-dir" in proc.stderr
+
+
+def test_rename_out_of_into_and_within_observed_directory(repo):
+    a = add_file(repo, "migrations/001_init.sql", "CREATE TABLE users (id INT);\n", "add mig")
+
+    # 1) Rename OUT of observed directory migrations/ into migrations_backup/
+    (repo.path / "migrations_backup").mkdir()
+    repo.git("mv", "migrations/001_init.sql", "migrations_backup/001_init.sql")
+    repo.git("commit", "-m", "archive migration outside watched dir")
+    b_out = repo.git("rev-parse", "HEAD")
+
+    # 2) Rename INTO observed directory database/migrations/
+    (repo.path / "database" / "migrations").mkdir(parents=True)
+    repo.git(
+        "mv",
+        "migrations_backup/001_init.sql",
+        "database/migrations/2026_01_init.sql",
+    )
+    repo.git("commit", "-m", "restore migration into watched dir")
+    b_in = repo.git("rev-parse", "HEAD")
+
+    # 3) Rename WITHIN observed directory database/migrations/
+    repo.git(
+        "mv",
+        "database/migrations/2026_01_init.sql",
+        "database/migrations/2026_02_renamed.sql",
+    )
+    repo.git("commit", "-m", "rename migration inside watched dir")
+    b_within = repo.git("rev-parse", "HEAD")
+
+    result = compare_manifests(
+        mem_manifest("tip", api=b_within),
+        mem_manifest("base", api=a),
+        {"api": repo.path},
+    )
+    (comp,) = result.components
+    assert comp.state == "ROLLBACK"
+    assert comp.migration_risk.state == "COMPLETE"
+    assert comp.migration_risk.findings == (
+        MigrationFinding(b_out, ("migrations/001_init.sql",)),
+        MigrationFinding(b_in, ("database/migrations/2026_01_init.sql",)),
+        MigrationFinding(
+            b_within,
+            (
+                "database/migrations/2026_01_init.sql",
+                "database/migrations/2026_02_renamed.sql",
+            ),
+        ),
+    )
+
+
+def test_merge_first_parent_and_real_root_commit(repo):
+    # Case A: mainline already has a migration (a2); feature branch (feat) only edits app.py.
+    # Merging feat into a2 (first parent = a2) and rolling back M -> a2 must NOT false-alarm.
+    a1 = repo.commit("a1", "v1\n")
+    a2 = add_file(repo, "migrations/001_main.sql", "CREATE TABLE main_t;\n", "main mig")
+
+    repo.git("checkout", "-q", "-b", "feat-no-mig", a1)
+    feat_app = add_file(repo, "app.py", "print('feat')\n", "feat code")
+
+    repo.git("checkout", "-q", "main")
+    repo.git("merge", "--no-ff", "-m", "merge feat without migration", feat_app)
+    m_clean = repo.git("rev-parse", "HEAD")
+
+    clean_rollback = compare_manifests(
+        mem_manifest("m", api=m_clean),
+        mem_manifest("a2", api=a2),
+        {"api": repo.path},
+    )
+    assert clean_rollback.components[0].state == "ROLLBACK"
+    assert clean_rollback.components[0].migration_risk.state == "COMPLETE"
+    assert clean_rollback.components[0].migration_risk.findings == ()
+
+    # Case B: feature branch adds a migration and is merged into m_clean (first parent = m_clean).
+    repo.git("checkout", "-q", "-b", "feat-with-mig", a2)
+    feat_mig = add_file(
+        repo, "migrations/002_feat.sql", "ALTER TABLE main_t ADD col INT;\n", "feat mig"
+    )
+    repo.git("checkout", "-q", "main")
+    repo.git("merge", "--no-ff", "-m", "merge feat with migration", feat_mig)
+    m_risky = repo.git("rev-parse", "HEAD")
+
+    risky_rollback = compare_manifests(
+        mem_manifest("m2", api=m_risky),
+        mem_manifest("m1", api=m_clean),
+        {"api": repo.path},
+    )
+    (comp_b,) = risky_rollback.components
+    assert comp_b.state == "ROLLBACK"
+    assert comp_b.migration_risk.findings == (
+        MigrationFinding(feat_mig, ("migrations/002_feat.sql",)),
+        MigrationFinding(m_risky, ("migrations/002_feat.sql",)),
+    )
+
+    # Case C: unrelated real root commit with a migration merged via --allow-unrelated-histories.
+    repo.git("checkout", "-q", "--orphan", "orphan-mig")
+    repo.git("rm", "-rf", ".")
+    orphan_root = add_file(
+        repo, "migrations/003_root.sql", "CREATE TABLE imported;\n", "real root mig"
+    )
+    repo.git("checkout", "-q", "main")
+    repo.git(
+        "merge",
+        "--allow-unrelated-histories",
+        "--no-ff",
+        "-m",
+        "merge unrelated migration root",
+        orphan_root,
+    )
+    m_orphan = repo.git("rev-parse", "HEAD")
+
+    orphan_rollback = compare_manifests(
+        mem_manifest("m3", api=m_orphan),
+        mem_manifest("m2", api=m_risky),
+        {"api": repo.path},
+    )
+    (comp_c,) = orphan_rollback.components
+    assert comp_c.state == "ROLLBACK"
+    assert comp_c.migration_risk.state == "COMPLETE"
+    assert comp_c.migration_risk.findings == (
+        MigrationFinding(orphan_root, ("migrations/003_root.sql",)),
+        MigrationFinding(m_orphan, ("migrations/003_root.sql",)),
+    )
+
+
+def test_shallow_insufficient_and_sufficient_history(partial_ancestry, repo, tmp_path):
+    _, shallow, a, b, _ = partial_ancestry
+    write_manifest(tmp_path / "b.json", "b", api=b)
+    write_manifest(tmp_path / "a.json", "a", api=a)
+
+    # Insufficient shallow history (b -> a): exit 2, component INDETERMINATE, risk INCOMPLETE.
+    proc = run_cli(
+        tmp_path,
+        "compare",
+        "b.json",
+        "a.json",
+        "--repo",
+        f"api={shallow}",
+        "--format",
+        "json",
+    )
+    assert proc.returncode == 2 and proc.stderr == ""
+    data = json.loads(proc.stdout)
+    assert data["verdict"] == "INDETERMINATE" and data["evidence_complete"] is False
+    (comp,) = data["components"]
+    assert comp["state"] == "INDETERMINATE"
+    assert comp["reason"] == "SHALLOW_INCOMPLETE_HISTORY"
+    assert comp["migration_risk"] == {
+        "error": None,
+        "findings": [],
+        "state": "INCOMPLETE",
+    }
+
+    term = run_cli(tmp_path, "compare", "b.json", "a.json", "--repo", f"api={shallow}")
+    md = run_cli(
+        tmp_path,
+        "compare",
+        "b.json",
+        "a.json",
+        "--repo",
+        f"api={shallow}",
+        "--format",
+        "markdown",
+    )
+    assert term.returncode == 2 and md.returncode == 2
+    assert "Inspeção de migrações incompleta (INCOMPLETE)" in term.stdout
+    assert "Inspeção de migrações incompleta (INCOMPLETE)" in md.stdout
+
+    # Shallow boundary commit MUST NOT be treated as a real root commit by git_ops.
+    boundaries = (shallow / ".git" / "shallow").read_text(encoding="ascii").splitlines()
+    assert boundaries
+    with pytest.raises(git.GitError, match="missing first parent"):
+        git.commit_changed_paths(shallow, boundaries[0])
+
+    # Sufficient shallow history (depth=2 on linear edit of an existing migration).
+    lin_repo_dir = tmp_path / "linear-src"
+    lin_repo_dir.mkdir()
+    lin = type(repo)(lin_repo_dir)
+    lin.git("init", "--template=", "--object-format=sha1", "-b", "main")
+    add_file(lin, "migrations/000_old.sql", "SELECT 0;\n", "older")
+    s1 = add_file(lin, "migrations/001_pay.sql", "SELECT 1;\n", "v1 mig")
+    s2 = add_file(lin, "migrations/001_pay.sql", "SELECT 2;\n", "edit mig")
+    shallow_ok = tmp_path / "shallow-ok"
+    lin.git("clone", "--depth", "2", lin.path.as_uri(), str(shallow_ok))
+
+    res_ok = compare_manifests(
+        mem_manifest("s2", api=s2),
+        mem_manifest("s1", api=s1),
+        {"api": shallow_ok},
+    )
+    assert res_ok.verdict == "CLEAN_ROLLBACK" and res_ok.evidence_complete is True
+    assert res_ok.components[0].migration_risk.state == "COMPLETE"
+    assert res_ok.components[0].migration_risk.findings == (
+        MigrationFinding(s2, ("migrations/001_pay.sql",)),
+    )
+
+
+def test_special_characters_in_migration_filenames(repo):
+    a = repo.commit("base", "init\n")
+    base_tree = repo.git("rev-parse", f"{a}^{{tree}}")
+
+    blob = subprocess.run(
+        ["git", "hash-object", "-w", "--stdin"],
+        cwd=repo.path,
+        input=b"CREATE TABLE weird (id INT);\n",
+        capture_output=True,
+        check=True,
+    ).stdout.decode("ascii").strip()
+
+    weird_leaf = "2026 12\tstep\n01_|_<script>.sql"
+    mig_tree = subprocess.run(
+        ["git", "mktree", "-z"],
+        cwd=repo.path,
+        input=f"100644 blob {blob}\t{weird_leaf}\0".encode(),
+        capture_output=True,
+        check=True,
+    ).stdout.decode("ascii").strip()
+
+    base_entries = subprocess.run(
+        ["git", "ls-tree", "-z", base_tree],
+        cwd=repo.path,
+        capture_output=True,
+        check=True,
+    ).stdout
+    root_tree = subprocess.run(
+        ["git", "mktree", "-z"],
+        cwd=repo.path,
+        input=base_entries + f"040000 tree {mig_tree}\tmigrations\0".encode(),
+        capture_output=True,
+        check=True,
+    ).stdout.decode("ascii").strip()
+
+    b = repo.git("commit-tree", root_tree, "-p", a, "-m", "add weird migration path")
+
+    result = compare_manifests(
+        mem_manifest("b", api=b),
+        mem_manifest("a", api=a),
+        {"api": repo.path},
+    )
+    expected_path = f"migrations/{weird_leaf}"
+    parsed = json.loads(render_json(result))
+    assert parsed["components"][0]["migration_risk"] == {
+        "error": None,
+        "findings": [{"paths": [expected_path], "sha": b}],
+        "state": "COMPLETE",
+    }
+
+    term = render_terminal(result)
+    assert "migrations/2026 12\tstep 01_|_<script>.sql" in term
+
+    md = render_markdown(result)
+    assert "<script>" not in md
+    assert html.unescape(md).count("migrations/2026 12\tstep 01_|_<script>.sql") == 1
+
+
+def test_partial_query_failure_preserves_proven_findings_and_verdict(
+    repo, tmp_path, monkeypatch, capsys
+):
+    a = repo.commit("a", "base\n")
+    b = add_file(repo, "migrations/001_first.sql", "SELECT 1;\n", "first mig")
+    c = add_file(repo, "migrations/002_second.sql", "SELECT 2;\n", "second mig")
+    d = add_file(repo, "migrations/003_third.sql", "SELECT 3;\n", "third mig")
+
+    admin_dir = tmp_path / "admin"
+    repo.git("init", "--template=", "--object-format=sha1", "-b", "main", str(admin_dir))
+    admin = type(repo)(admin_dir)
+    adm0 = admin.commit("adm0", "1\n")
+    adm1 = admin.commit("adm1", "2\n")
+
+    write_manifest(tmp_path / "from.json", "from", api=d, admin=adm0)
+    write_manifest(tmp_path / "to.json", "to", api=a, admin=adm1)
+
+    real_changed = git.commit_changed_paths
+
+    def flaky_changed_paths(checkout: Path, sha: str) -> tuple[str, ...]:
+        if sha == c:
+            raise git.GitError("simulated object corruption on middle commit")
+        return real_changed(checkout, sha)
+
+    monkeypatch.setattr(git, "commit_changed_paths", flaky_changed_paths)
+
+    code = cli_main(
+        [
+            "compare",
+            str(tmp_path / "from.json"),
+            str(tmp_path / "to.json"),
+            "--repo",
+            f"api={repo.path}",
+            "--repo",
+            f"admin={admin.path}",
+            "--format",
+            "json",
+        ]
+    )
+    out = capsys.readouterr()
+    assert code == 0 and out.err == ""
+    report = json.loads(out.out)
+    assert report["verdict"] == "MIXED_ROLLBACK"
+    assert report["evidence_complete"] is True
+
+    admin_comp, api_comp = report["components"]
+    assert admin_comp["state"] == "FORWARD"
+    assert admin_comp["migration_risk"] == {
+        "error": None,
+        "findings": [],
+        "state": "NOT_APPLICABLE",
+    }
+    assert api_comp["state"] == "ROLLBACK"
+    assert api_comp["migration_risk"]["state"] == "INCOMPLETE"
+    assert c[:12] in api_comp["migration_risk"]["error"]
+    assert api_comp["migration_risk"]["findings"] == [
+        {"paths": ["migrations/001_first.sql"], "sha": b},
+        {"paths": ["migrations/003_third.sql"], "sha": d},
+    ]
+
+    result_obj = compare_manifests(
+        load_manifest(tmp_path / "from.json"),
+        load_manifest(tmp_path / "to.json"),
+        {"api": repo.path, "admin": admin.path},
+    )
+    for rendered in (render_terminal(result_obj), html.unescape(render_markdown(result_obj))):
+        assert "Confira o schema do banco antes de concluir o rollback." in rendered
+        assert f"Commit que saiu: {b[:12]} · migrations/001_first.sql" in rendered
+        assert f"Commit que saiu: {d[:12]} · migrations/003_third.sql" in rendered
+        assert "Inspeção de migrações incompleta (INCOMPLETE)" in rendered
+
+
+def test_existing_releases_fixture_verdicts_and_migration_states(releases):
+    folder, _ = releases
+    for base, expected_verdict, expected_api_mig_state in (
+        ("v2", "MIXED_ROLLBACK", "COMPLETE"),
+        ("v1", "FORWARD", "NOT_APPLICABLE"),
+    ):
+        proc = run_cli(
+            folder,
+            "compare",
+            f"{base}.json",
+            "v3.json",
+            "--repo",
+            "api=./srv api",
+            "--format",
+            "json",
+        )
+        assert proc.returncode == 0
+        data = json.loads(proc.stdout)
+        assert data["verdict"] == expected_verdict
+        assert data["evidence_complete"] is True
+        by_name = {c["name"]: c["migration_risk"] for c in data["components"]}
+        assert by_name["admin"] == {
+            "error": None,
+            "findings": [],
+            "state": "NOT_APPLICABLE",
+        }
+        assert by_name["frontend"] == {
+            "error": None,
+            "findings": [],
+            "state": "NOT_APPLICABLE",
+        }
+        assert by_name["api"] == {
+            "error": None,
+            "findings": [],
+            "state": expected_api_mig_state,
+        }
+
+
+def test_out_of_scope_component_states(repo):
+    a = repo.commit("a", "1\n")
+    b = repo.commit("b", "2\n")
+    result = compare_manifests(
+        mem_manifest("r1", removed=a, same=a, forward=a),
+        mem_manifest("r2", added=b, same=a, forward=b),
+        {"forward": repo.path},
+    )
+    assert result.verdict == "FORWARD" and result.evidence_complete is True
+    by_name = {c.name: (c.state, c.migration_risk.state, c.migration_risk.findings) for c in result.components}
+    assert by_name == {
+        "added": ("ADDED", "NOT_APPLICABLE", ()),
+        "forward": ("FORWARD", "NOT_APPLICABLE", ()),
+        "removed": ("REMOVED", "NOT_APPLICABLE", ()),
+        "same": ("UNCHANGED", "NOT_APPLICABLE", ()),
+    }

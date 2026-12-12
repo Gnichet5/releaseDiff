@@ -7,7 +7,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import NoReturn
 
-from .engine import compare_manifests
+from .engine import compare_manifests, normalize_migration_dir
 from .manifest import ManifestError, load_manifest
 from .renderers import render_json, render_markdown, render_terminal
 
@@ -27,6 +27,15 @@ def _repo(value: str) -> tuple[str, Path]:
     ):
         raise argparse.ArgumentTypeError("use --repo nome=caminho")
     return name, Path(path)
+
+
+def _migration_dir(value: str) -> str:
+    try:
+        return normalize_migration_dir(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            f"use --migration-dir com caminho relativo válido ({exc})"
+        ) from exc
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -51,6 +60,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         metavar="nome=caminho",
         help="substituir o checkout de um componente (repetível)",
     )
+    compare.add_argument(
+        "--migration-dir",
+        type=_migration_dir,
+        action="append",
+        default=None,
+        metavar="CAMINHO",
+        help="diretório relativo de migrações a observar (repetível; substitui os padrões)",
+    )
     formats = {
         "terminal": render_terminal,
         "markdown": render_markdown,
@@ -70,7 +87,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         c.name: args.repos_dir / c.name for m in (base, target) for c in m.components
     }
     checkouts.update(args.repo)
-    result = compare_manifests(base, target, checkouts)
+    result = compare_manifests(
+        base, target, checkouts, migration_dirs=args.migration_dir
+    )
     report = formats[args.format](result)
     # Redirected reports (including GitHub summaries) are UTF-8 on Windows too.
     if not sys.stdout.isatty() and hasattr(sys.stdout, "buffer"):

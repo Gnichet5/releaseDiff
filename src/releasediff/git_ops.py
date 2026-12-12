@@ -6,6 +6,8 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
+EMPTY_TREE_SHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+
 
 class GitError(RuntimeError):
     """Git could not complete a query."""
@@ -148,6 +150,47 @@ def diff_stat(repo: Path, base: str, target: str) -> str:
         _sha(target),
         "--",
     ).stdout.strip()
+
+
+def commit_changed_paths(repo: Path, sha: str) -> tuple[str, ...]:
+    """Paths touched by sha relative to its true first parent (or empty tree for a real root).
+
+    Reads raw commit headers so shallow-grafted boundaries are never mistaken for root
+    commits, and disables rename collapsing with NUL delimiters so additions, edits,
+    deletions, both endpoints of renames, and control characters in paths are preserved.
+    """
+    sha = _sha(sha)
+    if not has_commit(repo, sha):
+        raise GitError(f"{repo}: commit not found: {sha}")
+    parents: list[str] = []
+    for line in _git(repo, "cat-file", "commit", sha).stdout.splitlines():
+        if not line:
+            break
+        if line.startswith("parent "):
+            parents.append(_sha(line[7:].strip()))
+    if not parents:
+        reference = EMPTY_TREE_SHA
+    else:
+        reference = parents[0]
+        if not has_commit(repo, reference):
+            raise GitError(f"{repo}: missing first parent {reference} for {sha}")
+    output = _git(
+        repo,
+        "diff-tree",
+        "-r",
+        "--no-commit-id",
+        "--no-renames",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--ignore-submodules=none",
+        "--name-only",
+        "-z",
+        reference,
+        sha,
+        "--",
+    ).stdout
+    paths = output.removesuffix("\0").split("\0") if output else []
+    return tuple(dict.fromkeys(paths))
 
 
 def history_complete(repo: Path, base: str, target: str) -> bool:

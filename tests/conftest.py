@@ -1,5 +1,6 @@
 """Real SHA-1 repositories with deterministic commits for integration tests."""
 
+import json
 import os
 import subprocess
 from pathlib import Path
@@ -82,3 +83,40 @@ def partial_ancestry(repo: GitRepo) -> tuple[Path, Path, str, str, str]:
     repo.git("branch", "tip-a", a)
     repo.git("update-ref", "refs/heads/main", b)
     return repo.path, repo.shallow_clone(3), a, b, common
+
+
+def _write_release_manifest(path: Path, kind: str, **components: str) -> None:
+    data = {
+        "schema_version": 1,
+        "release_id": path.stem,
+        "manifest_type": kind,
+        "created_at": "2026-12-08T10:00:00Z",
+        "components": [{"name": name, "sha": sha} for name, sha in components.items()],
+    }
+    path.write_text(json.dumps(data), encoding="utf-8", newline="\n")
+
+
+@pytest.fixture
+def releases(repo: GitRepo, tmp_path: Path):
+    paths = tmp_path / "repos"
+    paths.mkdir()
+    a0 = repo.commit("A0 base", "api")
+    a1 = repo.commit("A1 ativa o novo fluxo de login", "api v2")
+    # Only the API checkout requires an override.
+    repo.git("clone", str(repo.path), str(tmp_path / "srv api"))
+    for name in ("admin", "frontend"):
+        repo.git("init", "--template=", "-b", "main", str(paths / name))
+    admin = type(repo)(paths / "admin")
+    b0 = admin.commit("B0 base", "admin")
+    b1 = admin.commit("B1 corrige a validação", "admin 1")
+    b2 = admin.commit("B2 ajusta `perfil` | edição", "admin 2")
+    c0 = type(repo)(paths / "frontend").commit("C0 base", "frontend")
+    for version, kind, api, adm in (
+        ("v1", "build", a0, b0),
+        ("v2", "deploy", a1, b0),
+        ("v3", "deploy", a0, b2),
+    ):
+        _write_release_manifest(
+            tmp_path / f"{version}.json", kind, api=api, admin=adm, frontend=c0
+        )
+    return tmp_path, (a1, b1, b2)

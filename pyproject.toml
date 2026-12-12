@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "releasediff"
-version = "0.1.0"
+version = "0.2.0.dev0"
 readme = "README.md"
 description = "Compare release manifests across local Git repositories"
 license = "MIT"

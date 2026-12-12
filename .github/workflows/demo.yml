@@ -32,6 +32,10 @@ jobs:
           }
           check_release v2 MIXED_ROLLBACK
           check_release v1 FORWARD
+          releasediff compare migration/c.json migration/a.json --repos-dir migration/repos --format json > migration-c-a.json
+          python -c 'import json, sys; r = json.load(open(sys.argv[1])); api = next(c for c in r["components"] if c["name"] == "api"); ok = r["verdict"] == "CLEAN_ROLLBACK" and r["evidence_complete"] is True and len(api["migration_risk"]["findings"]) == 2; sys.exit(0 if ok else str(r))' migration-c-a.json
+          releasediff compare migration/c.json migration/a.json --repos-dir migration/repos --format markdown >> "$GITHUB_STEP_SUMMARY"
+          echo >> "$GITHUB_STEP_SUMMARY"
       - name: Preparar diretório público do Pages
         shell: bash
         run: |

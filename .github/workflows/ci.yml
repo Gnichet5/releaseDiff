@@ -32,10 +32,14 @@ jobs:
           import shutil
           import subprocess
           import tempfile
+          import tomllib
           import venv
           from pathlib import Path
 
           checkout = Path.cwd().resolve()
+          declared_version = tomllib.loads(
+              (checkout / "pyproject.toml").read_text(encoding="utf-8")
+          )["project"]["version"]
           wheels = list((checkout / "dist").glob("releasediff-*.whl"))
           assert len(wheels) == 1, f"Expected 1 built wheel, got {wheels}"
           wheel = wheels[0]
@@ -64,13 +68,19 @@ jobs:
                   "ver = m.version('releasediff'); "
                   "loc = pathlib.Path(releasediff.__file__).resolve(); "
                   "vroot = pathlib.Path(sys.argv[1]).resolve(); "
+                  "expected_ver = sys.argv[2]; "
                   "pkgs = {(d.metadata['Name'] or '').lower() for d in m.distributions()}; "
-                  "assert ver == '0.1.0', ver; "
+                  "assert ver == expected_ver, (ver, expected_ver); "
                   "assert vroot in loc.parents and 'site-packages' in loc.parts, loc; "
                   "assert 'pytest' not in pkgs, pkgs; "
                   "print(ver, loc)"
               )
-              subprocess.run([str(py), "-c", probe, str(venv_dir)], cwd=ext, env=env, check=True)
+              subprocess.run(
+                  [str(py), "-c", probe, str(venv_dir), declared_version],
+                  cwd=ext,
+                  env=env,
+                  check=True,
+              )
 
               demo_dir = ext / "demo"
               subprocess.run(
@@ -101,6 +111,34 @@ jobs:
               report = json.loads(proc.stdout)
               assert report["verdict"] == "MIXED_ROLLBACK", report["verdict"]
               assert report["evidence_complete"] is True, report
+
+              mig_proc = subprocess.run(
+                  [
+                      str(cli),
+                      "compare",
+                      str(demo_dir / "migration" / "c.json"),
+                      str(demo_dir / "migration" / "a.json"),
+                      "--repos-dir",
+                      str(demo_dir / "migration" / "repos"),
+                      "--format",
+                      "json",
+                  ],
+                  cwd=ext,
+                  env=env,
+                  capture_output=True,
+                  text=True,
+                  encoding="utf-8",
+                  check=False,
+              )
+              assert mig_proc.returncode == 0 and not mig_proc.stderr, (
+                  mig_proc.returncode,
+                  mig_proc.stderr,
+              )
+              mig_report = json.loads(mig_proc.stdout)
+              assert mig_report["verdict"] == "CLEAN_ROLLBACK", mig_report["verdict"]
+              api_mig = next(c for c in mig_report["components"] if c["name"] == "api")
+              assert api_mig["diff_stat"] == "", api_mig["diff_stat"]
+              assert len(api_mig["migration_risk"]["findings"]) == 2, api_mig["migration_risk"]
           PY
       - if: matrix.os == 'ubuntu-latest' && matrix.python == '3.14'
         uses: actions/upload-artifact@v6
