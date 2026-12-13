@@ -14,7 +14,9 @@ header{padding-bottom:24px;border-bottom:1px solid var(--line)}
 header p,small,.muted,label{color:var(--dim);font-size:14px}
 .logo{background:#2466d9;border-radius:11px;padding:9px;width:46px;height:46px}
 svg{width:18px;height:18px;flex:none;stroke:currentColor;fill:none;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
-.incident{margin:24px 0 20px}
+.scenarios{margin:20px 0 0;padding:14px 18px;display:flex;flex-direction:column;gap:10px}
+.scenario-badge{font-size:13px;font-weight:700;color:var(--blue)}
+.incident{margin:22px 0 20px}
 .incident p{color:#c3c9d4;margin:6px 0 16px;max-width:87ch}
 .actions{flex-wrap:wrap;gap:10px}
 button,select{background:#20242c;font:inherit;color:inherit;border:1px solid #414853;border-radius:7px;padding:9px 14px;cursor:pointer;transition:background .15s,border-color .15s}
@@ -46,6 +48,9 @@ details[open] summary svg{transform:rotate(180deg)}
 .details{padding:0 20px 18px;overflow-wrap:anywhere}
 .details p{margin-top:8px}
 .details code{display:block;color:var(--dim);font-size:13px}
+.mig-alert{margin-top:12px;padding:10px 14px;border:1px solid #6b5327;background:#221b10;border-radius:8px}
+.mig-alert p{margin-top:0;color:var(--gold);font-weight:600}
+.mig-alert code{color:#f5deb3;margin-top:4px}
 #json{margin-top:16px;border:1px solid var(--line);border-radius:8px}
 #json summary{padding:12px 16px;justify-content:space-between;color:#dce3ee}
 pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:380px;overflow:auto;font-size:13px;padding:16px;margin:0;background:#0c0f13}
@@ -92,9 +97,13 @@ details[open]>summary::before{transform:rotate(90deg)}
 <main>
 <header><svg class="logo" viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="5" r="2.5"/><circle cx="19" cy="5" r="2.5"/><circle cx="5" cy="19" r="2.5"/><path d="M5 8v8M19 8c0 8-14 1-14 8"/></svg>
 <div><h1>ReleaseDiff</h1><p>Compare entregas entre múltiplos repositórios Git.</p></div></header>
+<section class="scenarios panel" aria-label="Cenário da demonstração">
+<span class="scenario-badge" id="active-scenario"></span>
+<div class="actions"><button aria-pressed="true" id="sc-checkout">Cenário 1 · Incidente no checkout (v0.1)</button><button aria-pressed="false" id="sc-migration">Cenário 2 · Rollback com migração (v0.2)</button></div>
+</section>
 <section class="incident">
-<h2>A correção realmente restaurou a versão estável?</h2>
-<p>Nesta loja fictícia, clientes relataram falhas ao finalizar pedidos após a v2. Compare a correção (v3) com o incidente (v2) para ver o que mudou e com a versão estável (v1) para conferir o que permaneceu. A causa ainda está em investigação.</p>
+<h2 id="incident-title">A correção realmente restaurou a versão estável?</h2>
+<p id="incident-desc">Nesta loja fictícia, clientes relataram falhas ao finalizar pedidos após a v2. Compare a correção (v3) com o incidente (v2) para ver o que mudou e com a versão estável (v1) para conferir o que permaneceu. A causa ainda está em investigação.</p>
 <div class="actions"><button aria-pressed="true" id="fix">Investigar a correção</button><button aria-pressed="false" id="stable">Verificar retorno à versão estável</button></div>
 </section>
 <div class="controls">
@@ -116,7 +125,7 @@ details[open]>summary::before{transform:rotate(90deg)}
 <footer><h2>Reproduzir no terminal</h2>
 <div class="command panel"><code id="command"></code><div class="command-side"><span class="command-hint">Gere antes os repositórios a partir do checkout com <code>python examples/generate_demo.py demo</code> e execute este comando dentro de <code>demo/</code> (padrão <code>./repos</code>).</span><button id="copy"><svg viewBox="0 0 24 24"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M15 5V3H3v12h2"/></svg>Copiar</button></div></div>
 <p aria-live="polite" id="feedback"></p>
-<p>Este HTML offline já inclui os nove relatórios e continua disponível para exploração sem instalação local.</p><details class="panel" id="local"><summary>Reproduzir localmente</summary>
+<p>Este HTML offline já inclui os relatórios dos dois cenários e continua disponível para exploração sem instalação local.</p><details class="panel" id="local"><summary>Reproduzir localmente</summary>
 <p>Comece na raiz de uma cópia limpa do projeto. São necessários Git e Python 3.11 ou superior com pip e venv. Use o comando python da sua instalação. A instalação pode precisar de acesso à internet.</p>
 <h3>PowerShell</h3><pre id="powershell">python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install .
@@ -130,12 +139,44 @@ releasediff compare demo/v2.json demo/v3.json --repos-dir demo/repos</pre>
 </details></footer>
 </main>
 <script type="application/json" id="reports"><!--REPORTS--></script>
+<script type="application/json" id="migration-reports"><!--MIGRATION_REPORTS--></script>
 <script>
 "use strict";
 const byId = id => document.getElementById(id);
-const reports = JSON.parse(byId("reports").textContent);
+const SCENARIOS = {
+  checkout: {
+    badge: "Cenário ativo: 1 · Incidente no checkout (v0.1 — v1 → v2 → v3, sem migrações)",
+    title: "A correção realmente restaurou a versão estável?",
+    desc: "Nesta loja fictícia, clientes relataram falhas ao finalizar pedidos após a v2. Compare a correção (v3) com o incidente (v2) para ver o que mudou e com a versão estável (v1) para conferir o que permaneceu. A causa ainda está em investigação.",
+    primaryBtn: "Investigar a correção",
+    primaryPair: ["v2", "v3"],
+    secondaryBtn: "Verificar retorno à versão estável",
+    secondaryPair: ["v1", "v3"],
+    reports: JSON.parse(byId("reports").textContent),
+    versions: {v1:"Estável", v2:"Incidente", v3:"Correção"},
+    services: ["api", "admin", "frontend"],
+    cliPrefix: "",
+    reposArg: ""
+  },
+  migration: {
+    badge: "Cenário ativo: 2 · Rollback com migração de banco (v0.2 — a → b → c, alerta de schema)",
+    title: "O rollback de código atravessou uma migração de banco?",
+    desc: "Em b, a API recebeu uma migração Laravel de status de pagamento; em c, o arquivo foi removido após consolidação, deixando a árvore Git de c idêntica à de a. Compare c → a ou b → a: o ReleaseDiff sinaliza os commits que saíram e tocaram migrações mesmo com diff final vazio. O alerta descreve apenas o Git; execução e compatibilidade do schema exigem evidência operacional.",
+    primaryBtn: "Investigar rollback C → A (árvores idênticas)",
+    primaryPair: ["c", "a"],
+    secondaryBtn: "Investigar rollback B → A",
+    secondaryPair: ["b", "a"],
+    reports: JSON.parse(byId("migration-reports").textContent),
+    versions: {a:"Base sem migração", b:"Adiciona migração", c:"Remove arquivo de migração"},
+    services: ["api", "frontend"],
+    cliPrefix: "migration/",
+    reposArg: " --repos-dir migration/repos"
+  }
+};
+let currentKey = "checkout";
+let reports = SCENARIOS.checkout.reports;
+let versions = SCENARIOS.checkout.versions;
 const base = byId("base"), target = byId("target");
-const versions = {v1:"Estável", v2:"Incidente", v3:"Correção"};
 const states = {FORWARD:"Avançou", ROLLBACK:"Voltou", UNCHANGED:"Sem alteração"};
 const verdicts = {
   IDENTICAL:"mesma composição",
@@ -178,6 +219,23 @@ function component(c) {
       .replace(/(\d+) deletions?\(-\)/, (_, n) => n === "1" ? "1 linha removida" : n + " linhas removidas");
     info.append(text("p", stat || "Árvores idênticas"));
   }
+  const risk = c.migration_risk;
+  if (risk && risk.findings && risk.findings.length) {
+    const alertBox = text("div", "", "mig-alert");
+    const msg = c.state === "ROLLBACK"
+      ? "Confira o schema do banco antes de concluir o rollback."
+      : "Confira o schema do banco: commits que saíram tocaram migrações.";
+    alertBox.append(text("p", msg));
+    for (const finding of risk.findings) {
+      for (const path of finding.paths) {
+        alertBox.append(text("code", "Commit que saiu: " + finding.sha.slice(0, 12) + " · " + path));
+      }
+    }
+    info.append(alertBox);
+  }
+  if (risk && risk.state === "INCOMPLETE") {
+    info.append(text("p", "Inspeção de migrações incompleta (INCOMPLETE).", "warning"));
+  }
   for (const [direction, list] of [["Entrou", c.entered], ["Saiu", c.exited]]) {
     for (const commit of list) {
       info.append(text("p", direction + " · " + commit.subject), text("code", commit.sha));
@@ -190,36 +248,39 @@ function component(c) {
 const recipes = ["powershell","bash"].map(id => [byId(id), byId(id).textContent]);
 
 function evolution() {
+  const keys = Object.keys(versions);
+  const firstVer = keys[0];
+  const chainLabel = keys.join(" → ");
   const inverted = base.value > target.value;
   byId("timeline-note").textContent = inverted
-    ? "Seleção acima invertida (" + base.value + " → " + target.value + "). A cronologia abaixo mantém a ordem fixa de implantação (v1 → v2 → v3), comparando cada release com a imediatamente anterior."
-    : "Ordem fixa de implantação (v1 → v2 → v3): cada etapa abaixo compara apenas com a release imediatamente anterior (v1 → v2 e v2 → v3), separada do par selecionado (" + base.value + " → " + target.value + ") no quadro principal.";
+    ? "Seleção acima invertida (" + base.value + " → " + target.value + "). A cronologia abaixo mantém a ordem fixa de implantação (" + chainLabel + "), comparando cada release com a imediatamente anterior."
+    : "Ordem fixa de implantação (" + chainLabel + "): cada etapa abaixo compara apenas com a release imediatamente anterior, separada do par selecionado (" + base.value + " → " + target.value + ") no quadro principal.";
   const table = byId("history");
   table.replaceChildren();
   const header = table.createTHead().insertRow();
   header.append(text("th","Serviço"));
   const body = table.createTBody();
   const rows = new Map();
-  for (const name of Object.keys(names)) {
+  for (const name of SCENARIOS[currentKey].services) {
     const row = body.insertRow();
     row.append(text("th", name));
     rows.set(name, row);
   }
-  let previous = "v1";
-  for (const version of Object.keys(versions)) {
+  let previous = firstVer;
+  for (const version of keys) {
     const roles = [];
     if (version === base.value) roles.push("Origem selecionada");
     if (version === target.value) roles.push("Destino selecionado");
     const style = roles.length ? "selected" : "";
-    const stepLabel = version === "v1" ? "Base inicial (" + versions[version] + ")" : "Transição " + previous + " → " + version;
+    const stepLabel = version === firstVer ? "Base inicial (" + versions[version] + ")" : "Transição " + previous + " → " + version;
     const heading = text("th", version, style);
     heading.append(text("small", roles.length ? stepLabel + " · " + roles.join(" / ") : stepLabel));
     header.append(heading);
     for (const c of reports[previous + "-" + version].components) {
       const cell = text("td", c.target_sha.slice(0,7), style + " " + c.state);
       let transition;
-      if (version === "v1") {
-        transition = shortNames[c.name] + " inicial em v1";
+      if (version === firstVer) {
+        transition = shortNames[c.name] + " inicial em " + firstVer;
       } else if (c.state === "FORWARD") {
         transition = shortNames[c.name] + " avançou de " + previous + " para " + version;
       } else if (c.state === "ROLLBACK") {
@@ -237,22 +298,26 @@ function evolution() {
 
 function summarize(report) {
   const from = report.base_release_id, to = report.target_release_id;
+  const firstVer = Object.keys(versions)[0];
   if (from === to) {
-    return "Par selecionado (" + from + " → " + to + "): API igual à " + from + ", painel administrativo igual à " + from + " e loja igual à " + from + ".";
+    const sameParts = report.components.map(c => inlineNames[c.name] + " igual à " + from);
+    return "Par selecionado (" + from + " → " + to + "): " + sameParts.join(", ") + ".";
   }
   const changed = report.components.filter(c => c.state !== "UNCHANGED");
   const unchanged = report.components.filter(c => c.state === "UNCHANGED")
     .map(c => inlineNames[c.name] + " igual à " + from);
-  const stable = reports["v1-v1"].components;
-  if (from === "v1" && to === "v3" && changed.length === 1 && changed[0].name === "admin") {
+  const stable = reports[firstVer + "-" + firstVer].components;
+  if (currentKey === "checkout" && from === "v1" && to === "v3" && changed.length === 1 && changed[0].name === "admin") {
     return "Par selecionado (v1 → v3): a composição ainda difere da versão estável — o painel administrativo avançou " + changed[0].entered.length + " commits, com " + unchanged.join(" e ") + ".";
   }
   const prefix = from > to ? "Par selecionado (" + from + " → " + to + ", ordem invertida): " : "Par selecionado (" + from + " → " + to + "): ";
   const parts = changed.map(c => {
     if (c.state === "ROLLBACK") {
       const prior = stable.find(item => item.name === c.name);
-      const version = c.target_sha === prior.target_sha ? "v1" : to;
-      return leadNames[c.name] + " voltou à revisão da " + version + ".";
+      const version = c.target_sha === prior.target_sha ? firstVer : to;
+      const migCount = c.migration_risk && c.migration_risk.findings ? c.migration_risk.findings.length : 0;
+      const migNote = migCount ? " (" + migCount + (migCount === 1 ? " commit que saiu tocou migração)" : " commits que saíram tocaram migrações)") : "";
+      return leadNames[c.name] + " voltou à revisão da " + version + migNote + ".";
     }
     return leadNames[c.name] + " avançou " + c.entered.length + (c.entered.length === 1 ? " commit." : " commits.");
   });
@@ -264,6 +329,7 @@ function summarize(report) {
 }
 
 function render() {
+  const sc = SCENARIOS[currentKey];
   const report = reports[base.value + "-" + target.value];
   const title = byId("verdict");
   title.className = report.verdict;
@@ -279,18 +345,32 @@ function render() {
   byId("pair-scope").textContent =
     "Quadro do par selecionado: " + base.value + " (" + versions[base.value] + ", Origem) → " +
     target.value + " (" + versions[target.value] + ", Destino)" + direction;
-  for (const [id, from] of [["fix","v2"],["stable","v1"]]) {
-    byId(id).setAttribute("aria-pressed", base.value === from && target.value === "v3");
-  }
+  byId("fix").setAttribute("aria-pressed", base.value === sc.primaryPair[0] && target.value === sc.primaryPair[1]);
+  byId("stable").setAttribute("aria-pressed", base.value === sc.secondaryPair[0] && target.value === sc.secondaryPair[1]);
   evolution();
   byId("explanation").textContent = summarize(report);
+  const basePath = "demo/" + sc.cliPrefix + base.value + ".json";
+  const targetPath = "demo/" + sc.cliPrefix + target.value + ".json";
+  const reposPath = "demo/" + sc.cliPrefix + "repos";
   for (const [element, template] of recipes) {
-    element.textContent = template.replace("v2.json",base.value + ".json").replace("v3.json --repos",target.value + ".json --repos");
+    element.textContent = template
+      .replace("demo/v2.json", basePath)
+      .replace("demo/v3.json", targetPath)
+      .replace("demo/repos", reposPath);
   }
   byId("components").replaceChildren(...report.components.map(component));
   byId("raw").textContent = JSON.stringify(report, null, 2);
-  byId("command").textContent = "releasediff compare " + base.value + ".json " + target.value + ".json";
+  byId("command").textContent =
+    "releasediff compare " + sc.cliPrefix + base.value + ".json " + sc.cliPrefix + target.value + ".json" + sc.reposArg;
   byId("feedback").textContent = "";
+}
+
+function populateOptions() {
+  for (const input of [base, target]) {
+    input.replaceChildren();
+    for (const [id, title] of Object.entries(versions)) input.add(new Option(id + " · " + title, id));
+    input.onchange = render;
+  }
 }
 
 function select(from, to) {
@@ -298,21 +378,47 @@ function select(from, to) {
   target.value = to;
   render();
 }
-for (const input of [base, target]) {
-  for (const [id, title] of Object.entries(versions)) input.add(new Option(id + " · " + title, id));
-  input.onchange = render;
-}
-byId("swap").onclick = () => select(target.value, base.value);
-function investigate(from, scroll = true) {
-  select(from, "v3");
-  const report = reports[from + "-v3"];
+
+function investigatePair(from, to, scroll = true) {
+  select(from, to);
+  const report = reports[from + "-" + to];
   byId("components").querySelectorAll("details").forEach((box, i) => {
     box.open = report.components[i].state !== "UNCHANGED";
   });
   if (scroll) byId("verdict").scrollIntoView({block:"nearest"});
 }
-byId("fix").onclick = () => investigate("v2");
-byId("stable").onclick = () => investigate("v1");
+
+function investigate(from, scroll = true) {
+  investigatePair(from, "v3", scroll);
+}
+
+function setScenario(key, scroll = false) {
+  currentKey = key;
+  const sc = SCENARIOS[key];
+  reports = sc.reports;
+  versions = sc.versions;
+  byId("active-scenario").textContent = sc.badge;
+  byId("incident-title").textContent = sc.title;
+  byId("incident-desc").textContent = sc.desc;
+  byId("fix").textContent = sc.primaryBtn;
+  byId("stable").textContent = sc.secondaryBtn;
+  byId("sc-checkout").setAttribute("aria-pressed", key === "checkout");
+  byId("sc-migration").setAttribute("aria-pressed", key === "migration");
+  populateOptions();
+  investigatePair(sc.primaryPair[0], sc.primaryPair[1], scroll);
+}
+
+byId("sc-checkout").onclick = () => setScenario("checkout", true);
+byId("sc-migration").onclick = () => setScenario("migration", true);
+byId("swap").onclick = () => select(target.value, base.value);
+byId("fix").onclick = () => {
+  const [from, to] = SCENARIOS[currentKey].primaryPair;
+  investigatePair(from, to);
+};
+byId("stable").onclick = () => {
+  const [from, to] = SCENARIOS[currentKey].secondaryPair;
+  investigatePair(from, to);
+};
 byId("copy").onclick = async () => {
   const command = byId("command");
   try {
@@ -331,6 +437,7 @@ byId("copy").onclick = async () => {
   }
   byId("feedback").textContent = "Comando copiado.";
 };
+setScenario("checkout", false);
 investigate("v2", false);
 </script>
 </html>

@@ -1,4 +1,5 @@
 import json
+import os
 import shutil
 import subprocess
 import sysconfig
@@ -154,3 +155,25 @@ def test_renderers():
     data = json.loads(render_json(r))
     assert [c["diff_stat"] for c in data["components"]] == ["", None]
     assert data["components"][0]["entered"][0]["sha"] == tip
+
+
+def test_redirected_utf8_under_cp1252(tmp_path):
+    exe = shutil.which("releasediff", path=sysconfig.get_path("scripts"))
+    assert exe
+    env = {**os.environ, "PYTHONIOENCODING": "cp1252"}
+
+    help_proc = subprocess.run(
+        [exe, "compare", "--help"], cwd=tmp_path, env=env, capture_output=True, check=False
+    )
+    assert help_proc.returncode == 0 and help_proc.stderr == b""
+    assert "diretório" in help_proc.stdout.decode("utf-8")
+
+    err_proc = subprocess.run(
+        [exe, "compare", "a.json", "b.json", "--migration-dir", ""],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        check=False,
+    )
+    assert err_proc.returncode == 1 and err_proc.stdout == b""
+    assert "válido" in err_proc.stderr.decode("utf-8")

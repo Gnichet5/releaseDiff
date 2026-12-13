@@ -114,3 +114,21 @@ def test_shallow_hidden_ancestry_with_visible_base(partial_ancestry):
     assert ops.has_commit(shallow, a) and ops.has_commit(shallow, b)
     assert not ops.is_ancestor(shallow, a, b)
     assert ops.merge_bases(shallow, a, b) == (common,)
+
+
+def test_commit_changed_paths_objects_and_root(repo):
+    root = repo.commit("initial", "hello\n")
+    assert ops.commit_changed_paths(repo.path, root) == ("file.txt",)
+    second = repo.commit("edit", "world\n")
+    assert ops.commit_changed_paths(repo.path, second) == ("file.txt",)
+
+    repo.git("tag", "-a", "v1-tag", "-m", "annotated")
+    for non_commit in (
+        "f" * 40,
+        repo.git("rev-parse", "HEAD:file.txt"),
+        repo.git("rev-parse", "v1-tag"),
+    ):
+        with pytest.raises(ops.GitError):
+            ops.commit_changed_paths(repo.path, non_commit)
+    with pytest.raises(ValueError):
+        ops.commit_changed_paths(repo.path, "HEAD")

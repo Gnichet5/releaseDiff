@@ -70,6 +70,16 @@ HISTORY = {
 }
 VERSIONS = {"v1": (0, 0, 0), "v2": (1, 0, 0), "v3": (0, 2, 0)}
 
+MIGRATION_FILE = "database/migrations/2026_12_10_add_payment_status.php"
+MIGRATION_PHP = """<?php
+return new class {
+    public function up(): string {
+        return "ALTER TABLE orders ADD COLUMN payment_status VARCHAR(20) NOT NULL DEFAULT 'pending';";
+    }
+};
+"""
+MIGRATION_VERSIONS = {"a": (0, 0), "b": (1, 0), "c": (2, 0)}
+
 
 def git(path: Path, *args: str, day: int = 1) -> str:
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
@@ -107,6 +117,44 @@ def make_repo(path: Path, name: str) -> list[str]:
     return commits
 
 
+def make_migration_repo(path: Path, name: str) -> list[str]:
+    path.mkdir()
+    git(path, "init", "--template=", "--object-format=sha1", "-b", "main")
+    if name == "frontend":
+        file = path / "frontend.py"
+        message, code = HISTORY["frontend"][0]
+        file.write_bytes(code.encode())
+        git(path, "add", file.name)
+        git(path, "commit", "-m", message, day=10)
+        return [git(path, "rev-parse", "HEAD")]
+
+    app = path / "api.py"
+    app.write_bytes(
+        b'def record_payment(order_id, amount):\n    return {"order_id": order_id, "amount": amount}\n'
+    )
+    git(path, "add", app.name)
+    git(path, "commit", "-m", "feat(payments): record order payment", day=10)
+    rev_a = git(path, "rev-parse", "HEAD")
+
+    mig = path / MIGRATION_FILE
+    mig.parent.mkdir(parents=True, exist_ok=True)
+    mig.write_bytes(MIGRATION_PHP.encode())
+    git(path, "add", MIGRATION_FILE)
+    git(path, "commit", "-m", "feat(db): add payment_status column migration", day=11)
+    rev_b = git(path, "rev-parse", "HEAD")
+
+    git(path, "rm", MIGRATION_FILE)
+    git(
+        path,
+        "commit",
+        "-m",
+        "chore(db): prune applied migration file after baseline refresh",
+        day=12,
+    )
+    rev_c = git(path, "rev-parse", "HEAD")
+    return [rev_a, rev_b, rev_c]
+
+
 def save(path: Path, text: str) -> None:
     data = text.encode()
     if path.exists():
@@ -119,26 +167,34 @@ def save(path: Path, text: str) -> None:
         stream.write(data)
 
 
-def html(reports: dict[str, dict]) -> str:
+def html(reports: dict[str, dict], migration_reports: dict[str, dict]) -> str:
     template = Path(__file__).with_name("demo.html").read_text(encoding="utf-8")
     payload = json.dumps(reports, sort_keys=True).replace("<", "\\u003c")
-    return template.replace("<!--REPORTS-->", payload)
+    mig_payload = json.dumps(migration_reports, sort_keys=True).replace("<", "\\u003c")
+    return template.replace("<!--REPORTS-->", payload).replace(
+        "<!--MIGRATION_REPORTS-->", mig_payload
+    )
 
 
-def generate(output: Path) -> None:
-    output = output.resolve()
-    repos = output / "repos"
-    reports_dir = output / "reports"
-    for folder in (repos, reports_dir):
+def _stage_scenario(
+    scenario_root: Path,
+    components: tuple[str, ...],
+    builder,
+    versions: dict[str, tuple[int, ...]],
+    start_day: int,
+) -> dict[str, dict]:
+    repos = scenario_root / "repos"
+    reports_dir = scenario_root / "reports"
+    for folder in (scenario_root, repos, reports_dir):
+        folder.mkdir(parents=True, exist_ok=True)
         if folder.resolve() != folder:
             raise FileExistsError(f"Diretório redirecionado: {folder}")
-        folder.mkdir(parents=True, exist_ok=True)
-    checkouts = {name: repos / name for name in HISTORY}
+    checkouts = {name: repos / name for name in components}
     revisions = {}
-    with TemporaryDirectory(dir=output) as temp:
+    with TemporaryDirectory(dir=scenario_root) as temp:
         for name, checkout in checkouts.items():
             staged = Path(temp) / name
-            revisions[name] = make_repo(staged, name)
+            revisions[name] = builder(staged, name)
             if checkout.exists():
                 if (
                     checkout.resolve() != checkout
@@ -150,7 +206,8 @@ def generate(output: Path) -> None:
                 staged.rename(checkout)
 
     manifests = {}
-    for day, (version, indexes) in enumerate(VERSIONS.items(), 1):
+    for offset, (version, indexes) in enumerate(versions.items()):
+        day = start_day + offset
         data = {
             "schema_version": 1,
             "release_id": version,
@@ -158,10 +215,10 @@ def generate(output: Path) -> None:
             "created_at": f"2026-06-{day:02d}T18:00:00Z",
             "components": [
                 {"name": name, "sha": revisions[name][index]}
-                for name, index in zip(HISTORY, indexes, strict=True)
+                for name, index in zip(components, indexes, strict=True)
             ],
         }
-        path = output / f"{version}.json"
+        path = scenario_root / f"{version}.json"
         save(path, json.dumps(data, indent=2) + "\n")
         manifests[version] = load_manifest(path)
 
@@ -174,7 +231,25 @@ def generate(output: Path) -> None:
         report = render_json(comparison)
         save(reports_dir / f"{key}.json", report + "\n")
         reports[key] = json.loads(report)
-    save(output / "index.html", html(reports))
+    return reports
+
+
+def generate(output: Path) -> None:
+    output = output.resolve()
+    output.mkdir(parents=True, exist_ok=True)
+    if output.resolve() != output:
+        raise FileExistsError(f"Diretório redirecionado: {output}")
+    reports = _stage_scenario(
+        output, tuple(HISTORY), make_repo, VERSIONS, start_day=1
+    )
+    migration_reports = _stage_scenario(
+        output / "migration",
+        ("api", "frontend"),
+        make_migration_repo,
+        MIGRATION_VERSIONS,
+        start_day=10,
+    )
+    save(output / "index.html", html(reports, migration_reports))
 
 
 if __name__ == "__main__":

@@ -3,8 +3,12 @@
 import os
 import re
 import subprocess
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
+
+EMPTY_TREE_SHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+COMMIT_BATCH_SIZE = 256
 
 
 class GitError(RuntimeError):
@@ -23,11 +27,25 @@ def _sha(value: str) -> str:
     return value.lower()
 
 
-def _git(
-    repo: Path, *args: str, input_text: str = "", allowed: tuple[int, ...] = (0,)
-) -> subprocess.CompletedProcess[str]:
-    # Pin the gitdir (also accepts worktree gitfiles). Never discover a parent
-    # repository, inherit a caller's object store, or fetch missing objects.
+def _redact_repo(repo: Path, text: str) -> str:
+    """Strip local absolute or relative checkout paths from shareable diagnostics."""
+    candidates = {str(repo), repo.as_posix()}
+    try:
+        resolved = repo.resolve()
+        candidates.update({str(resolved), resolved.as_posix()})
+    except OSError:
+        pass
+    flags = re.IGNORECASE if os.name == "nt" else 0
+    redacted = text
+    for candidate in sorted(
+        (c for c in candidates if c and c != "."), key=len, reverse=True
+    ):
+        redacted = re.sub(re.escape(candidate), "<checkout>", redacted, flags=flags)
+    return redacted
+
+
+def _git_env() -> dict[str, str]:
+    # Never discover a parent repository, inherit a caller's object store, or fetch missing objects.
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     env.update(
         LC_ALL="C",
@@ -39,12 +57,45 @@ def _git(
         GIT_OPTIONAL_LOCKS="0",
         GIT_NO_REPLACE_OBJECTS="1",
     )
+    return env
+
+
+def _git_bytes(
+    repo: Path,
+    *args: str,
+    input_bytes: bytes = b"",
+    allowed: tuple[int, ...] = (0,),
+) -> subprocess.CompletedProcess[bytes]:
     command = ["git", "--git-dir=.git", *args]
     try:
         result = subprocess.run(
             command,
             cwd=repo,
-            env=env,
+            env=_git_env(),
+            input=input_bytes,
+            capture_output=True,
+            check=False,
+        )
+    except OSError as exc:
+        raise GitError(_redact_repo(repo, f"{args[0]}: {exc}")) from exc
+    if result.returncode not in allowed:
+        err = _redact_repo(
+            repo, result.stderr.decode("utf-8", errors="replace").strip()
+        )
+        raise GitError(f"{args[0]} exited {result.returncode}: {err}")
+    return result
+
+
+def _git(
+    repo: Path, *args: str, input_text: str = "", allowed: tuple[int, ...] = (0,)
+) -> subprocess.CompletedProcess[str]:
+    # Pin the gitdir (also accepts worktree gitfiles).
+    command = ["git", "--git-dir=.git", *args]
+    try:
+        result = subprocess.run(
+            command,
+            cwd=repo,
+            env=_git_env(),
             input=input_text,
             capture_output=True,
             text=True,
@@ -53,11 +104,10 @@ def _git(
             check=False,
         )
     except OSError as exc:
-        raise GitError(f"{repo}: {args[0]}: {exc}") from exc
+        raise GitError(_redact_repo(repo, f"{args[0]}: {exc}")) from exc
     if result.returncode not in allowed:
-        raise GitError(
-            f"{repo}: {args[0]} exited {result.returncode}: {result.stderr.strip()}"
-        )
+        err = _redact_repo(repo, result.stderr.strip())
+        raise GitError(f"{args[0]} exited {result.returncode}: {err}")
     return result
 
 
@@ -72,7 +122,7 @@ def is_checkout_root(repo: Path) -> bool:
             or "must be run in a work tree" in result.stderr
         ):
             return False
-        raise GitError(f"{repo}: {result.stderr.strip()}")
+        raise GitError(_redact_repo(repo, result.stderr.strip()))
     return Path(result.stdout.rstrip("\n")).resolve() == repo.resolve()
 
 
@@ -87,7 +137,7 @@ def has_commit(repo: Path, sha: str) -> bool:
         repo, "cat-file", "--batch-check=%(objecttype)", input_text=sha + "\n"
     )
     if result.stderr:
-        raise GitError(f"{repo}: cat-file: {result.stderr.strip()}")
+        raise GitError(f"cat-file: {_redact_repo(repo, result.stderr.strip())}")
     return result.stdout.rstrip("\n") == "commit"
 
 
@@ -150,22 +200,238 @@ def diff_stat(repo: Path, base: str, target: str) -> str:
     ).stdout.strip()
 
 
-def history_complete(repo: Path, base: str, target: str) -> bool:
-    """Prove exclusive commits and best common ancestors in a shallow checkout.
+def _parse_batch_commits(
+    repo: Path, chunk_shas: list[str]
+) -> tuple[dict[str, str | None], dict[str, str]]:
+    """Read raw commit headers in one cat-file --batch call without applying shallow grafts."""
+    first_parent: dict[str, str | None] = {}
+    errors: dict[str, str] = {}
+    stdin_data = ("\n".join(chunk_shas) + "\n").encode("ascii")
+    try:
+        proc = _git_bytes(repo, "cat-file", "--batch", input_bytes=stdin_data)
+    except GitError as exc:
+        for sha in chunk_shas:
+            errors[sha] = str(exc)
+        return {}, errors
 
-    A one-sided frontier can hide exclusive commits. Even a shared frontier
-    can hide a path to an apparently exclusive commit, or an ancestry link
-    between multiple visible merge bases. Prove each exclusive commit (and,
-    when more than one visible merge base exists, each such base) strictly
-    descends from every shared frontier: acyclicity then rules out a hidden
-    path back to it. Frontiers unreachable from both tips are irrelevant.
+    raw = proc.stdout
+    pos = 0
+    total = len(raw)
+    for queried in chunk_shas:
+        nl = raw.find(b"\n", pos)
+        if nl == -1:
+            errors[queried] = "truncated cat-file --batch stream"
+            continue
+        header = raw[pos:nl].decode("ascii", errors="replace")
+        pos = nl + 1
+        if header.endswith(" missing"):
+            errors[queried] = f"commit not found: {queried}"
+            continue
+        parts = header.split(" ")
+        if len(parts) != 3:
+            errors[queried] = f"unexpected cat-file header for {queried}"
+            continue
+        _, obj_type, size_text = parts
+        size = int(size_text)
+        if pos + size > total:
+            errors[queried] = f"truncated object body for {queried}"
+            pos = total
+            continue
+        body = raw[pos : pos + size]
+        pos += size + (1 if pos + size < total and raw[pos + size] == 0x0A else 0)
+        if obj_type != "commit":
+            errors[queried] = f"expected commit object, got {obj_type}: {queried}"
+            continue
+        parents: list[str] = []
+        for raw_line in body.split(b"\n"):
+            if not raw_line:
+                break
+            if raw_line.startswith(b"parent "):
+                parents.append(_sha(raw_line[7:].strip().decode("ascii")))
+        first_parent[queried] = parents[0] if parents else None
+
+    if not first_parent:
+        return {}, errors
+
+    # Verify any external first_parent not already proven to be a commit in this batch.
+    external = list(
+        dict.fromkeys(
+            fp
+            for fp in first_parent.values()
+            if fp is not None and fp not in first_parent
+        )
+    )
+    valid_external: set[str] = set()
+    if external:
+        try:
+            chk = _git_bytes(
+                repo,
+                "cat-file",
+                "--batch-check=%(objectname) %(objecttype)",
+                input_bytes=("\n".join(external) + "\n").encode("ascii"),
+            )
+            for line in chk.stdout.decode("ascii", errors="replace").splitlines():
+                tokens = line.split(" ")
+                if len(tokens) == 2 and tokens[1] == "commit":
+                    valid_external.add(tokens[0])
+        except GitError as exc:
+            for sha, fp in list(first_parent.items()):
+                if fp in external:
+                    errors[sha] = str(exc)
+                    del first_parent[sha]
+            return first_parent, errors
+
+    for sha, fp in list(first_parent.items()):
+        if fp is not None and fp not in first_parent and fp not in valid_external:
+            errors[sha] = f"missing first parent {fp} for {sha}"
+            del first_parent[sha]
+
+    return first_parent, errors
+
+
+def _parse_diff_tree_stream(
+    raw_stdout: bytes, expected_shas: set[str]
+) -> dict[str, tuple[str, ...]] | None:
+    """Parse raw NUL-delimited diff-tree --stdin output unambiguously.
+
+    Every file record starts with ':' metadata followed unconditionally by its raw path
+    token, so SHA-like paths, ':'-prefixed paths, control characters, and empty commits
+    (emitted via --always) associate unambiguously with their commit header.
     """
+    tokens = raw_stdout.removesuffix(b"\x00").split(b"\x00") if raw_stdout else []
+    grouped: dict[str, list[str]] = {}
+    current: str | None = None
+    idx = 0
+    total = len(tokens)
+    while idx < total:
+        tok = tokens[idx]
+        if not tok.startswith(b":"):
+            text = tok.decode("ascii", errors="replace").strip()
+            if not re.fullmatch("[0-9a-fA-F]{40}", text):
+                return None
+            current = text.lower()
+            grouped.setdefault(current, [])
+            idx += 1
+        else:
+            if current is None or idx + 1 >= total:
+                return None
+            path_str = tokens[idx + 1].decode("utf-8", errors="surrogateescape")
+            grouped[current].append(path_str)
+            idx += 2
+    if set(grouped.keys()) != expected_shas:
+        return None
+    return {sha: tuple(dict.fromkeys(paths)) for sha, paths in grouped.items()}
+
+
+def _diff_tree_pairs(
+    repo: Path,
+    pairs: list[tuple[str, str | None]],
+    paths_out: dict[str, tuple[str, ...]],
+    errors_out: dict[str, str],
+) -> None:
+    if not pairs:
+        return
+    stdin_lines = [
+        f"{sha}\n" if fp is None else f"{sha} {fp}\n" for sha, fp in pairs
+    ]
+    try:
+        proc = subprocess.run(
+            [
+                "git",
+                "--git-dir=.git",
+                "diff-tree",
+                "--stdin",
+                "--always",
+                "--root",
+                "--first-parent",
+                "-m",
+                "-r",
+                "--no-renames",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--ignore-submodules=none",
+                "-z",
+            ],
+            cwd=repo,
+            env=_git_env(),
+            input="".join(stdin_lines).encode("ascii"),
+            capture_output=True,
+            check=False,
+        )
+    except OSError as exc:
+        msg = _redact_repo(repo, f"diff-tree: {exc}")
+        for sha, _ in pairs:
+            errors_out[sha] = msg
+        return
+
+    if proc.returncode == 0:
+        expected = {sha for sha, _ in pairs}
+        parsed = _parse_diff_tree_stream(proc.stdout, expected)
+        if parsed is not None:
+            paths_out.update(parsed)
+            return
+
+    if len(pairs) == 1:
+        sha, _ = pairs[0]
+        err = _redact_repo(
+            repo, proc.stderr.decode("utf-8", errors="replace").strip()
+        )
+        errors_out[sha] = (
+            f"diff-tree exited {proc.returncode}: {err}"
+            if proc.returncode
+            else "malformed diff-tree output"
+        )
+        return
+
+    # Bisect failing batch to isolate corrupt/missing intermediate trees while preserving
+    # batch execution and proven findings before and after the broken object.
+    mid = len(pairs) // 2
+    _diff_tree_pairs(repo, pairs[:mid], paths_out, errors_out)
+    _diff_tree_pairs(repo, pairs[mid:], paths_out, errors_out)
+
+
+def commits_changed_paths(
+    repo: Path,
+    shas: Sequence[str],
+    *,
+    batch_size: int = COMMIT_BATCH_SIZE,
+) -> tuple[dict[str, tuple[str, ...]], dict[str, str]]:
+    """Inspect changed paths for shas in bounded stdin batches, isolating per-commit errors."""
+    if batch_size < 1:
+        raise ValueError("batch_size must be positive")
+    normalized = [_sha(s) for s in shas]
+    unique = list(dict.fromkeys(normalized))
+    if not unique:
+        return {}, {}
+
+    paths_by_sha: dict[str, tuple[str, ...]] = {}
+    errors_by_sha: dict[str, str] = {}
+    for offset in range(0, len(unique), batch_size):
+        chunk = unique[offset : offset + batch_size]
+        first_parents, chunk_errors = _parse_batch_commits(repo, chunk)
+        errors_by_sha.update(chunk_errors)
+        pairs = [(sha, first_parents[sha]) for sha in chunk if sha in first_parents]
+        _diff_tree_pairs(repo, pairs, paths_by_sha, errors_by_sha)
+    return paths_by_sha, errors_by_sha
+
+
+def commit_changed_paths(repo: Path, sha: str) -> tuple[str, ...]:
+    """Paths touched by sha relative to its true first parent (or empty tree for a real root)."""
+    target = _sha(sha)
+    paths_by_sha, errors_by_sha = commits_changed_paths(repo, (target,))
+    if target in errors_by_sha:
+        raise GitError(errors_by_sha[target])
+    return paths_by_sha[target]
+
+
+def history_complete(repo: Path, base: str, target: str) -> bool:
+    """Prove exclusive commits and best common ancestors in a shallow checkout."""
     base, target = _sha(base), _sha(target)
     filename = _git(repo, "rev-parse", "--git-path", "shallow").stdout.rstrip("\n")
     try:
         boundaries = (repo / filename).read_text(encoding="ascii").splitlines()
     except (OSError, UnicodeError) as exc:
-        raise GitError(f"{repo}: shallow boundaries: {exc}") from exc
+        raise GitError(_redact_repo(repo, f"shallow boundaries: {exc}")) from exc
     needed = set(
         _git(repo, "rev-list", f"{base}...{target}", "--").stdout.splitlines()
     )
@@ -174,7 +440,7 @@ def history_complete(repo: Path, base: str, target: str) -> bool:
         needed.update(bases)
     for boundary in boundaries:
         if not re.fullmatch("[0-9a-f]{40}", boundary):
-            raise GitError(f"{repo}: invalid shallow boundary")
+            raise GitError("invalid shallow boundary")
         left = is_ancestor(repo, boundary, base)
         right = is_ancestor(repo, boundary, target)
         if left != right:

@@ -1,7 +1,10 @@
 import json
 import runpy
+import shlex
+import shutil
 import subprocess
 import sys
+import sysconfig
 from itertools import product
 from pathlib import Path
 
@@ -21,15 +24,21 @@ def generate(output):
 
 
 def repo_commits(repo_dir: Path) -> list[str]:
-    out = subprocess.run(
-        ["git", "log", "--reverse", "--format=%H"],
+    cmd = ["git", "log", "--reverse", "--format=%H"]
+    proc = subprocess.run(
+        cmd,
         cwd=repo_dir,
-        check=True,
+        check=False,
         capture_output=True,
         text=True,
         encoding="utf-8",
-    ).stdout
-    return out.splitlines()
+    )
+    if proc.returncode != 0:
+        raise AssertionError(
+            f"git log failed: command={cmd!r} cwd={repo_dir} "
+            f"returncode={proc.returncode} stderr={proc.stderr.strip()!r}"
+        )
+    return proc.stdout.splitlines()
 
 
 @pytest.fixture(scope="module")
@@ -211,3 +220,113 @@ def test_commit_text_is_inert(tmp_path):
     components = embedded(page)["v1-v2"]["components"]
     api_report = next(c for c in components if c["name"] == "api")
     assert api_report["entered"][0]["subject"] == subject
+
+
+def embedded_migration(page):
+    start = '<script type="application/json" id="migration-reports">'
+    return json.loads(page.split(start, 1)[1].split("</script>", 1)[0])
+
+
+def test_v01_shas_preserved_and_migration_scenario(demo):
+    # Exact v0.1.0 public demo commit SHAs MUST remain unchanged.
+    assert repo_commits(demo / "repos" / "api") == [
+        "616366168a6200f518cbe06a5b246edca07119a4",
+        "5d3e80b7bbdde2db0e057725e625b7e739881c8a",
+    ]
+    assert repo_commits(demo / "repos" / "admin") == [
+        "85841231b68b8f5c41a19be9cc6ab5740c8481a5",
+        "2a56c30b5247b8c0c0cb7ca09574eaa7fe58acbd",
+        "53b70b9cd5be893787c9d964f7385db7f3e3a4c0",
+    ]
+    assert repo_commits(demo / "repos" / "frontend") == [
+        "b0f6c44da318d6e67c34cd1973870a8d65838551",
+    ]
+
+    mig_root = demo / "migration"
+    mig_repos = {name: mig_root / "repos" / name for name in ("api", "frontend")}
+    assert all(is_checkout_root(r) for r in mig_repos.values())
+    rev_a, rev_b, rev_c = repo_commits(mig_repos["api"])
+
+    page = (demo / "index.html").read_text(encoding="utf-8")
+    assert "Cenário 1 · Incidente no checkout (v0.1)" in page
+    assert "Cenário 2 · Rollback com migração (v0.2)" in page
+    mig_reports = embedded_migration(page)
+    assert len(mig_reports) == 9
+
+    c_to_a = mig_reports["c-a"]
+    assert c_to_a == json.loads((mig_root / "reports" / "c-a.json").read_text(encoding="utf-8"))
+    assert c_to_a["verdict"] == "CLEAN_ROLLBACK" and c_to_a["evidence_complete"] is True
+    api_comp = next(c for c in c_to_a["components"] if c["name"] == "api")
+    assert api_comp["state"] == "ROLLBACK"
+    assert (api_comp["base_sha"], api_comp["target_sha"]) == (rev_c, rev_a)
+    assert api_comp["diff_stat"] == ""
+    assert api_comp["migration_risk"] == {
+        "error": None,
+        "findings": [
+            {
+                "paths": ["database/migrations/2026_12_10_add_payment_status.php"],
+                "sha": rev_b,
+            },
+            {
+                "paths": ["database/migrations/2026_12_10_add_payment_status.php"],
+                "sha": rev_c,
+            },
+        ],
+        "state": "COMPLETE",
+    }
+
+
+def test_repo_commits_diagnostic_on_failure(tmp_path):
+    not_a_repo = tmp_path / "broken_repo_dir"
+    not_a_repo.mkdir()
+    with pytest.raises(AssertionError) as exc_info:
+        repo_commits(not_a_repo)
+    msg = str(exc_info.value)
+    assert "['git', 'log', '--reverse', '--format=%H']" in msg
+    assert str(not_a_repo) in msg
+    assert "returncode=128" in msg
+    assert "stderr=" in msg
+
+
+def test_all_18_combinations_and_copyable_commands(demo):
+    exe = shutil.which("releasediff", path=sysconfig.get_path("scripts"))
+    assert exe, 'Instale o projeto com pip install -e ".[dev]"'
+
+    page = (demo / "index.html").read_text(encoding="utf-8")
+    checkout_embedded = embedded(page)
+    migration_embedded = embedded_migration(page)
+    assert len(checkout_embedded) + len(migration_embedded) == 18
+
+    # Execute all 18 copyable terminal commands from inside demo/ as instructed in the UI hint.
+    for base, target in product(("v1", "v2", "v3"), repeat=2):
+        key = f"{base}-{target}"
+        copyable = f"releasediff compare {base}.json {target}.json"
+        argv = [exe, *shlex.split(copyable)[1:], "--format", "json"]
+        proc = subprocess.run(
+            argv,
+            cwd=demo,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        assert proc.returncode == 0 and proc.stderr == ""
+        assert json.loads(proc.stdout) == checkout_embedded[key]
+
+    for base, target in product(("a", "b", "c"), repeat=2):
+        key = f"{base}-{target}"
+        copyable = (
+            f"releasediff compare migration/{base}.json migration/{target}.json "
+            "--repos-dir migration/repos"
+        )
+        argv = [exe, *shlex.split(copyable)[1:], "--format", "json"]
+        proc = subprocess.run(
+            argv,
+            cwd=demo,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        assert proc.returncode == 0 and proc.stderr == ""
+        assert json.loads(proc.stdout) == migration_embedded[key]

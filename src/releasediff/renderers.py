@@ -2,6 +2,7 @@
 
 import json
 import re
+import unicodedata
 from dataclasses import asdict
 
 from .engine import ComparisonResult, ComponentResult
@@ -54,8 +55,66 @@ def _heading(r: ComparisonResult) -> tuple[str, str]:
         f"{_release(r.base_release_id, r.base_manifest_type)} → "
         f"{_release(r.target_release_id, r.target_manifest_type)}"
     )
-    evidence = "completa" if r.evidence_complete else "incompleta"
+    if not r.evidence_complete:
+        evidence = "incompleta"
+    elif any(c.migration_risk.state == "INCOMPLETE" for c in r.components):
+        evidence = "completa (apenas topologia; inspeção de migrações incompleta)"
+    else:
+        evidence = "completa"
     return releases, f"Veredito: {r.verdict} ({_VERDICTS[r.verdict]}) · Evidência: {evidence}"
+
+
+def format_display_path(path: str) -> str:
+    """Represent controls, raw bytes, and backslashes legibly and distinctly on one line."""
+    out: list[str] = []
+    for ch in path:
+        code = ord(ch)
+        if ch == "\\":
+            out.append("\\\\")
+        elif ch == "\n":
+            out.append("\\n")
+        elif ch == "\r":
+            out.append("\\r")
+        elif ch == "\t":
+            out.append("\\t")
+        elif 0xDC80 <= code <= 0xDCFF:
+            out.append(f"\\x{code - 0xDC00:02x}")
+        elif code < 0x20 or code == 0x7F:
+            out.append(f"\\x{code:02x}")
+        elif unicodedata.category(ch).startswith("C") or unicodedata.category(ch) in (
+            "Zl",
+            "Zp",
+        ):
+            if code <= 0xFFFF:
+                out.append(f"\\u{code:04x}")
+            else:
+                out.append(f"\\U{code:08x}")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def _migration_lines(c: ComponentResult):
+    risk = c.migration_risk
+    if risk.findings:
+        if c.state == "ROLLBACK":
+            yield "Confira o schema do banco antes de concluir o rollback."
+        else:
+            yield "Confira o schema do banco: commits que saíram tocaram migrações."
+        for finding in risk.findings:
+            for path in finding.paths:
+                yield f"Commit que saiu: {finding.sha[:12]} · {format_display_path(path)}"
+    if risk.state == "INCOMPLETE":
+        if risk.error:
+            yield (
+                "Inspeção de migrações incompleta (INCOMPLETE; "
+                f"evidência completa refere-se apenas à topologia) — {risk.error}"
+            )
+        else:
+            yield (
+                "Inspeção de migrações incompleta (INCOMPLETE) — "
+                "histórico do componente indeterminado."
+            )
 
 
 def _commits(c: ComponentResult):
@@ -73,6 +132,7 @@ def render_terminal(result: ComparisonResult) -> str:
     lines = [_line(releases), verdict, ""]
     for c in result.components:
         lines.append(f"{_line(c.name)} — {_line(_status(c))}")
+        lines.extend(f"  {_line(note)}" for note in _migration_lines(c))
         lines.extend(f"  {_line(entry)}" for entry in _commits(c))
     return "\n".join(lines)
 
@@ -95,8 +155,10 @@ def render_markdown(result: ComparisonResult) -> str:
     for c in result.components:
         lines.append(f"| {_md(c.name)} | {_md(_status(c))} |")
     for c in result.components:
-        if c.entered or c.exited:
+        notes = list(_migration_lines(c))
+        if notes or c.entered or c.exited:
             lines.extend(("", f"### {_md(c.name)}", ""))
+            lines.extend(f"- {_md(note)}" for note in notes)
             lines.extend(f"- {_md(entry)}" for entry in _commits(c))
     return "\n".join(lines)
 
