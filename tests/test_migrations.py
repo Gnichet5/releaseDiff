@@ -1032,3 +1032,79 @@ def test_raw_0xff_backslash_n_sha_like_markdown_and_round_trip(repo):
     ]
     assert md_rendered_paths == term_rendered_paths
     assert {_unformat_rendered_path(p) for p in md_rendered_paths} == expected_bytes
+
+
+def test_unicode_line_and_paragraph_separators_distinct_and_reversible(repo):
+    parent = repo.commit("base", "v0\n")
+    parent_tree = repo.git("rev-parse", f"{parent}^{{tree}}")
+    base_ls = _git_bytes_raw(repo.path, "ls-tree", "-z", parent_tree)
+
+    blob = (
+        _git_bytes_raw(repo.path, "hash-object", "-w", "--stdin", stdin=b"SELECT 1;\n")
+        .decode("ascii")
+        .strip()
+    )
+    five_leafs = [
+        b"a b.sql",
+        "a\u2028b.sql".encode(),
+        "a\u2029b.sql".encode(),
+        b"a\\u2028b.sql",
+        b"a\\u2029b.sql",
+    ]
+    mig_tree = _mktree_entries(
+        repo.path, [(b"100644 blob", blob, leaf) for leaf in five_leafs]
+    )
+    root_tree = (
+        _git_bytes_raw(
+            repo.path,
+            "mktree",
+            "-z",
+            stdin=base_ls + f"040000 tree {mig_tree}\tmigrations\0".encode("ascii"),
+        )
+        .decode("ascii")
+        .strip()
+    )
+    tip = repo.git("commit-tree", root_tree, "-p", parent, "-m", "five unicode separator variants")
+
+    result = compare_manifests(
+        mem_manifest("tip", api=tip),
+        mem_manifest("parent", api=parent),
+        {"api": repo.path},
+    )
+    expected_bytes = {b"migrations/" + leaf for leaf in five_leafs}
+    assert len(expected_bytes) == 5
+
+    # 1) JSON preserves exact decoded identity for all 5 paths
+    json_data = json.loads(render_json(result))
+    json_paths = json_data["components"][0]["migration_risk"]["findings"][0]["paths"]
+    assert len(json_paths) == 5 and len(set(json_paths)) == 5
+    assert {p.encode("utf-8", errors="surrogateescape") for p in json_paths} == expected_bytes
+
+    expected_rendered = {
+        "migrations/a b.sql",
+        "migrations/a\\u2028b.sql",
+        "migrations/a\\u2029b.sql",
+        "migrations/a\\\\u2028b.sql",
+        "migrations/a\\\\u2029b.sql",
+    }
+
+    # 2) Terminal renders 5 distinct single-line paths and round-trips losslessly
+    term = render_terminal(result)
+    term_lines = [line.strip() for line in term.splitlines() if "Commit que saiu:" in line]
+    assert len(term_lines) == 5
+    term_paths = [line.split(" · ", 1)[1] for line in term_lines]
+    assert len(set(term_paths)) == 5
+    assert set(term_paths) == expected_rendered
+    assert {_unformat_rendered_path(p) for p in term_paths} == expected_bytes
+
+    # 3) Markdown renders 5 distinct single-line paths and round-trips losslessly
+    md = render_markdown(result)
+    md_lines = [line for line in md.splitlines() if "Commit que saiu:" in line]
+    assert len(md_lines) == 5
+    md_paths = [
+        html.unescape(line.removeprefix("- ")).split(" · ", 1)[1]
+        for line in md_lines
+    ]
+    assert len(set(md_paths)) == 5
+    assert set(md_paths) == expected_rendered
+    assert {_unformat_rendered_path(p) for p in md_paths} == expected_bytes

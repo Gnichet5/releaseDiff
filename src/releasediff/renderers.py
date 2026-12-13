@@ -81,7 +81,10 @@ def format_display_path(path: str) -> str:
             out.append(f"\\x{code - 0xDC00:02x}")
         elif code < 0x20 or code == 0x7F:
             out.append(f"\\x{code:02x}")
-        elif unicodedata.category(ch).startswith("C"):
+        elif unicodedata.category(ch).startswith("C") or unicodedata.category(ch) in (
+            "Zl",
+            "Zp",
+        ):
             if code <= 0xFFFF:
                 out.append(f"\\u{code:04x}")
             else:
