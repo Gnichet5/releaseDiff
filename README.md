@@ -50,7 +50,7 @@ The generator creates deterministic SHA-1 repositories, deployment manifests and
 
 ## Installation and CLI
 
-Run `python -m pip install .` in the checkout with your preferred environment active. For a wheel, run `python -m pip wheel --no-deps . -w dist`, then install the built wheel from `dist/releasediff-*.whl` (e.g. `python -m pip install dist/releasediff-0.2.0.dev0-py3-none-any.whl`). The wheel provides the CLI and library. The demo generator and template live in the source checkout.
+Run `python -m pip install .` in the checkout with your preferred environment active. For a wheel, run `python -m pip wheel --no-deps . -w dist`, then install the built wheel from `dist/releasediff-*.whl` (e.g. `python -m pip install dist/releasediff-0.2.0-py3-none-any.whl`). The wheel provides the CLI and library. The demo generator and template live in the source checkout.
 
 With the environment active, run these examples **from the demo directory**.
 
@@ -81,7 +81,7 @@ By default, ReleaseDiff watches four repository-root-relative directories:
 
 Matching respects strict directory boundaries (`migrations_backup/` and a root file named `migrations` are distinct from `migrations/`). Passing `--migration-dir PATH` (repeatable) replaces these four defaults for that invocation. Additions, edits, deletions, and both source and destination paths of renames are checked—even if only one side of a rename falls inside an observed directory. Git path streams are read as raw bytes, split on NUL (`\0`) before reversible `surrogateescape` UTF-8 decoding, and inspected in bounded stdin batches (`git cat-file --batch` and `git diff-tree --stdin`) without normalizing `\r`, `\n`, `\r\n` or literal backslashes.
 
-In JSON reports, path strings preserve exact decoded identity: non-UTF-8 raw bytes (such as `0xff`) are escaped by Python's JSON encoder as lone surrogates (e.g. `\udcff`), which round-trip losslessly in Python (`json.loads` + `.encode('utf-8', 'surrogateescape')`), though strict RFC 8259 parsers outside Python may reject or replace unpaired surrogates. In terminal and Markdown reports, control characters, raw non-UTF-8 bytes and literal backslashes are rendered distinctly on a single line (`\\`, `\r`, `\n`, `\t`, `\xHH`, `\uHHHH`).
+In JSON reports, path strings preserve exact decoded identity: non-UTF-8 raw bytes (such as `0xff`) are escaped by Python's JSON encoder as lone surrogates (e.g. `\udcff`), which round-trip losslessly in Python (`json.loads` + `.encode('utf-8', 'surrogateescape')`), though strict RFC 8259 parsers outside Python may reject or replace unpaired surrogates. In terminal and Markdown reports, control characters, Unicode line and paragraph separators (`U+2028`, `U+2029`), raw non-UTF-8 bytes and literal backslashes are rendered distinctly and reversibly on a single line (`\\`, `\r`, `\n`, `\t`, `\xHH`, `\uHHHH`, `\UHHHHHHHH`).
 
 ### First-parent rule for merges and root commits
 
@@ -110,6 +110,21 @@ api — voltou (ROLLBACK)
   Saiu b27a061f1128 — chore(db): prune applied migration file after baseline refresh
 frontend — sem alteração (UNCHANGED)
 ```
+
+### Performance
+
+`examples/benchmark_rollbacks.py` benchmarks rollback comparisons across deterministic SHA-1 Git histories of 10, 100, 500 and 1,000 exited commits (`10%` touching watched migration directories), running three timed CLI comparisons per scenario with repository preparation excluded and verifying identical JSON reports.
+
+Bounded batching (`COMMIT_BATCH_SIZE = 256` via `git cat-file --batch` and `git diff-tree --stdin`) replaced per-commit Git subprocess spawning:
+
+| Exited commits | Migration commits | Git subprocesses (unbatched → v0.2.0) | Windows 11 median (unbatched → v0.2.0) | Linux container median (unbatched → v0.2.0) |
+| ---: | ---: | :---: | :---: | :---: |
+| 10 | 1 | `47 → 10` | `1.33s → 0.45s` (`2.96x`) | `0.19s → 0.12s` (`1.56x`) |
+| 100 | 10 | `407 → 10` | `10.51s → 0.41s` (`25.92x`) | `0.97s → 0.13s` (`7.24x`) |
+| 500 | 50 | `2,007 → 13` | `51.14s → 0.54s` (`95.29x`) | `4.22s → 0.18s` (`23.63x`) |
+| 1,000 | 100 | `4,007 → 19` | `115.98s → 0.67s` (`172.95x`) | `8.97s → 0.27s` (`33.42x`) |
+
+*Environments and limitations:* Windows measurements ran on Windows 11 (`10.0.22631`, `Python 3.14.3`, `git 2.45.1.windows.1`) with the source checkout on OneDrive-monitored NTFS and temporary repositories in `%TEMP%`. Linux measurements ran in a `python:3.12-alpine` Docker container (`Linux 6.18.58.1-WSL2 x86_64`, `Python 3.12.16`, `git 2.54.1`). Timings measure a single rolling-back component with linear history; actual wall-clock time varies with component count, tree size, disk/antivirus overhead, and batch bisection when intermediate Git objects are missing.
 
 ### Limits of what Git evidence proves
 
