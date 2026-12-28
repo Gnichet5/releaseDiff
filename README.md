@@ -50,7 +50,7 @@ The generator creates deterministic SHA-1 repositories, deployment manifests and
 
 ## Installation and CLI
 
-Run `python -m pip install .` in the checkout with your preferred environment active. For a wheel, run `python -m pip wheel --no-deps . -w dist`, then install the built wheel from `dist/releasediff-*.whl` (e.g. `python -m pip install dist/releasediff-0.2.0-py3-none-any.whl`). The wheel provides the CLI and library. The demo generator and template live in the source checkout.
+Run `python -m pip install .` in the checkout with your preferred environment active. For a wheel, run `python -m pip wheel --no-deps . -w dist`, then install the built wheel from `dist/releasediff-*.whl` (e.g. `python -m pip install dist/releasediff-0.3.0-py3-none-any.whl`). The wheel provides the CLI and library. The demo generator and template live in the source checkout.
 
 With the environment active, run these examples **from the demo directory**.
 
@@ -65,6 +65,39 @@ releasediff compare migration/c.json migration/a.json --repos-dir migration/repo
 By default the CLI resolves each component under `./repos/<name>` relative to the current working directory. Repeat `--repo` for individual overrides, quoting paths with spaces, e.g. `--repo "api=../service repos/api" --repo admin=../panel`. Each checkout must point to its worktree root. Added, removed and unchanged components need no checkout.
 
 Repeat `--migration-dir PATH` to replace the default watched migration directories for that invocation with one or more repository-relative directories (e.g. `--migration-dir sql/migrations --migration-dir ops/ddl`).
+
+### Generating manifests with `releasediff snapshot`
+
+Capture a validated Manifest v1 directly from local Git checkouts (`HEAD^{commit}`):
+
+```bash
+releasediff snapshot v2026.12.27 --repos-dir ./repos --with-remote --out v2026.12.27.json
+releasediff snapshot build-42 --type build --repo api=./srv-api --repo admin=./admin
+```
+
+- Scans immediate subdirectories containing `.git` inside `--repos-dir` (default `./repos` when present) and merges repeatable `--repo nome=caminho` overrides.
+- Resolves each component's full 40-character lowercase SHA-1, validates component names and Manifest v1 schema round-trip, and writes deterministic UTF-8 LF JSON (to `--out PATH` or stdout).
+- `--with-remote` inspects `git remote get-url origin` and normalizes HTTPS/SSH/Git remotes into `owner/repo` metadata, omitting local filesystem paths and `file://` URLs.
+- `--created-at ISO8601` overrides the default UTC timestamp ending in `Z`.
+
+### CI/CD policy gates and native summaries
+
+Add repeatable `--fail-on {rollback,diverged,migration}` gates and native Markdown summaries to `releasediff compare`:
+
+```bash
+releasediff compare v2.json v3.json \
+  --format json \
+  --fail-on rollback \
+  --fail-on migration \
+  --summary-file reports/summary.md \
+  --github-summary
+```
+
+- `--fail-on rollback`: triggers when any component is `ROLLBACK` (`CLEAN_ROLLBACK` or `MIXED_ROLLBACK`).
+- `--fail-on diverged`: triggers when any component is `DIVERGED`.
+- `--fail-on migration`: triggers when any component has non-empty `migration_risk.findings`.
+- When a gate trips with complete Git evidence, the CLI exits with code `3` and writes a concise Portuguese summary to `stderr`, keeping `--format json` stdout 100% pure parseable JSON. Incomplete Git evidence keeps precedence with exit code `2`.
+- `--summary-file PATH` writes the Markdown report (UTF-8 LF) regardless of `--format`. `--github-summary` appends Markdown directly to `$GITHUB_STEP_SUMMARY` (emitting a warning on `stderr` without crashing if unset).
 
 ## Rollback migration alerts
 
@@ -172,7 +205,7 @@ result = compare_manifests(base, target, paths)
 print(render_json(result))
 ```
 
-Pass optional `migration_dirs=["custom/migrations"]` to `compare_manifests` to override `DEFAULT_MIGRATION_DIRS`. Existing three-argument calls continue to use the four default directories. Use `parse_manifest(data)` for decoded input and `load_manifest(path)` for UTF-8 files to detect duplicate keys during JSON decoding.
+Pass optional `migration_dirs=["custom/migrations"]` to `compare_manifests` to override `DEFAULT_MIGRATION_DIRS`. Existing three-argument calls continue to use the four default directories. Use `evaluate_policy_gates(result, ["rollback", "migration"])` from `releasediff.engine` (or `releasediff`) to evaluate CI policy rules programmatically, and `create_snapshot` / `discover_checkouts` from `releasediff.snapshot` to build Manifest v1 snapshots from local checkouts. Use `parse_manifest(data)` for decoded input and `load_manifest(path)` for UTF-8 files to detect duplicate keys during JSON decoding.
 
 ## Reports
 
@@ -327,9 +360,10 @@ Release rules apply in this order.
 
 | Exit | Meaning |
 | --- | --- |
-| 0 | Complete release evidence (`verdict != "INDETERMINATE"`), or successful help. |
-| 1 | Invalid arguments, unreadable input or schema error. Diagnostic on stderr. |
-| 2 | Incomplete release evidence (`verdict == "INDETERMINATE"`). Known results on stdout. |
+| 0 | Complete release evidence (`verdict != "INDETERMINATE"`) with no `--fail-on` policy violated, or successful `snapshot` / help. |
+| 1 | Invalid arguments, unreadable input, schema error, or invalid snapshot checkout. Diagnostic on stderr. |
+| 2 | Incomplete release evidence (`verdict == "INDETERMINATE"`). Takes precedence over `--fail-on`. Known results on stdout. |
+| 3 | Complete release evidence, but one or more `--fail-on` policies were violated. Report on stdout; gate summary on stderr. |
 
 ### Reading migration inspection completeness
 
@@ -362,13 +396,17 @@ flowchart LR
 
 ## GitHub Actions
 
-After installing ReleaseDiff and preparing the demo, append a report to the job summary. Markdown reports include migration rollback alerts and any incomplete-inspection notices, while preserving the comparison exit code.
+After installing ReleaseDiff and preparing the demo, emit JSON or terminal output while appending Markdown directly to the job summary and enforcing policy gates:
 
 ```yaml
 - name: Review recovery
   working-directory: demo
   shell: bash
-  run: releasediff compare v2.json v3.json --format markdown >> "$GITHUB_STEP_SUMMARY"
+  run: |
+    releasediff compare v2.json v3.json \
+      --format json \
+      --github-summary \
+      --fail-on migration > report.json
 ```
 
 The [demo workflow](.github/workflows/demo.yml) generates fixtures, verifies verdicts across both scenarios, uploads the offline HTML and deploys the [public demo](https://gnichet5.github.io/releaseDiff/) to GitHub Pages. [CI](.github/workflows/ci.yml) covers Windows and Ubuntu with Python 3.11 and 3.14, including isolated verification of the built wheel against the version declared in `pyproject.toml`.

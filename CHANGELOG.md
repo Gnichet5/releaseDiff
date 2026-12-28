@@ -2,6 +2,14 @@
 
 All notable changes to ReleaseDiff are documented in this file.
 
+## [0.3.0] - 2026-12-28
+
+### Added
+
+- **`releasediff snapshot <release_id>` subcommand:** auto-generate schema-validated Manifest v1 JSON from local Git checkouts (`--repos-dir`, repeatable `--repo nome=caminho` overrides, `--type deploy|build`, `--created-at ISO8601`, `--with-remote` to normalize `origin` URLs into `owner/repo` while omitting local paths, and `--out PATH` for UTF-8 LF file output).
+- **CI/CD policy gates (`--fail-on`):** add repeatable `--fail-on {rollback,diverged,migration}` on `releasediff compare` plus `evaluate_policy_gates(result, fail_on)` and `PolicyViolation` in `releasediff.engine` / `releasediff`. Violations exit with code `3` and print a concise Portuguese summary to `stderr` while keeping `--format json` stdout 100% pure parseable JSON (incomplete Git evidence preserves precedence with exit code `2`).
+- **Native Markdown summaries:** add `--summary-file PATH` (UTF-8 LF file output alongside any stdout `--format`) and `--github-summary` (appends Markdown directly to `$GITHUB_STEP_SUMMARY`, emitting a non-fatal warning on `stderr` when unset).
+
 ## [0.2.0] - 2026-12-13
 
 ### Added

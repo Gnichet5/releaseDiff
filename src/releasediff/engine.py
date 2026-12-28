@@ -36,6 +36,14 @@ Verdict = Literal[
     "INDETERMINATE",
 ]
 MigrationState = Literal["COMPLETE", "INCOMPLETE", "NOT_APPLICABLE"]
+PolicyRule = Literal["rollback", "diverged", "migration"]
+VALID_POLICY_RULES: tuple[PolicyRule, ...] = ("rollback", "diverged", "migration")
+
+
+@dataclass(frozen=True)
+class PolicyViolation:
+    rule: PolicyRule
+    components: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -307,3 +315,36 @@ def compare_manifests(
         verdict != "INDETERMINATE",
         components,
     )
+
+
+def evaluate_policy_gates(
+    result: ComparisonResult, fail_on: Sequence[str] | None
+) -> tuple[PolicyViolation, ...]:
+    """Evaluate repeatable CI/CD policy gates against a ComparisonResult."""
+    if not fail_on:
+        return ()
+    if isinstance(fail_on, str):
+        raise TypeError("fail_on must be a sequence of policy rules, not a single string")
+
+    rules: list[PolicyRule] = []
+    for raw in fail_on:
+        if raw not in VALID_POLICY_RULES:
+            raise ValueError(f"unknown policy rule: {raw!r}")
+        if raw not in rules:
+            rules.append(raw)  # type: ignore[arg-type]
+
+    violations: list[PolicyViolation] = []
+    for rule in rules:
+        if rule == "rollback":
+            matched = tuple(c.name for c in result.components if c.state == "ROLLBACK")
+            if matched or result.verdict in ("CLEAN_ROLLBACK", "MIXED_ROLLBACK"):
+                violations.append(PolicyViolation("rollback", matched))
+        elif rule == "diverged":
+            matched = tuple(c.name for c in result.components if c.state == "DIVERGED")
+            if matched or result.verdict == "DIVERGED":
+                violations.append(PolicyViolation("diverged", matched))
+        elif rule == "migration":
+            matched = tuple(c.name for c in result.components if c.migration_risk.findings)
+            if matched:
+                violations.append(PolicyViolation("migration", matched))
+    return tuple(violations)

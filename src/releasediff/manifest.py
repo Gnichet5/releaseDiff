@@ -6,6 +6,8 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
+COMPONENT_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+
 
 @dataclass(frozen=True)
 class ComponentSpec:
@@ -86,7 +88,7 @@ def parse_manifest(data, source: str | Path = "<memory>") -> ReleaseManifest:
         required = ("commit",) if mapped else ("name", "sha")
         _fields(entry, required, ("repository",), loc)
         name = _text(key if mapped else entry["name"], f"{loc}.name")
-        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", name):
+        if not COMPONENT_NAME_RE.fullmatch(name):
             raise ManifestError(f"{loc}.name: invalid component name")
         if name in names:
             raise ManifestError(f"{loc}.name: duplicate component {name!r}")
@@ -119,3 +121,25 @@ def load_manifest(path: str | Path) -> ReleaseManifest:
     except (OSError, UnicodeError, json.JSONDecodeError) as exc:
         raise ManifestError(f"{path}: {exc}") from exc
     return parse_manifest(data, path)
+
+
+def manifest_to_dict(manifest: ReleaseManifest) -> dict[str, object]:
+    """Serialize a ReleaseManifest into canonical Manifest v1 primary object form."""
+    components: dict[str, dict[str, str]] = {}
+    for comp in sorted(manifest.components, key=lambda c: c.name):
+        entry: dict[str, str] = {"commit": comp.sha}
+        if comp.repository is not None:
+            entry["repository"] = comp.repository
+        components[comp.name] = entry
+    return {
+        "schema_version": manifest.schema_version,
+        "release_id": manifest.release_id,
+        "manifest_type": manifest.manifest_type,
+        "created_at": manifest.created_at,
+        "components": components,
+    }
+
+
+def dump_manifest(manifest: ReleaseManifest) -> str:
+    """Format a ReleaseManifest as deterministic indented JSON."""
+    return json.dumps(manifest_to_dict(manifest), indent=2, ensure_ascii=False)

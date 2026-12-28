@@ -6,6 +6,7 @@ import subprocess
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urlsplit
 
 EMPTY_TREE_SHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 COMMIT_BATCH_SIZE = 256
@@ -128,6 +129,61 @@ def is_checkout_root(repo: Path) -> bool:
 
 def is_shallow(repo: Path) -> bool:
     return _git(repo, "rev-parse", "--is-shallow-repository").stdout.strip() == "true"
+
+
+def head_commit(repo: Path) -> str:
+    """Resolve HEAD to its full lowercase 40-character SHA-1 commit ID."""
+    raw = _git(repo, "rev-parse", "--verify", "HEAD^{commit}").stdout.strip()
+    try:
+        return _sha(raw)
+    except ValueError as exc:
+        raise GitError(f"HEAD commit is not a 40-character SHA-1: {raw!r}") from exc
+
+
+def origin_remote_url(repo: Path) -> str | None:
+    """Return the configured 'origin' remote URL, or None when absent."""
+    result = _git(repo, "remote", "get-url", "origin", allowed=(0, 2, 128))
+    if result.returncode == 0:
+        url = result.stdout.strip()
+        return url or None
+    if "no such remote" in result.stderr.lower():
+        return None
+    err = _redact_repo(repo, result.stderr.strip())
+    raise GitError(f"remote exited {result.returncode}: {err}")
+
+
+def normalize_remote_repository(url: str) -> str | None:
+    """Normalize a Git remote URL into 'owner/repo' (or multi-segment slug) metadata.
+
+    Local filesystem paths and file:// URLs return None to avoid leaking host paths.
+    """
+    raw = url.strip()
+    if not raw or any(ch.isspace() for ch in raw):
+        return None
+
+    path: str | None = None
+    if "://" in raw:
+        parsed = urlsplit(raw)
+        if parsed.scheme.lower() not in ("http", "https", "ssh", "git"):
+            return None
+        if not parsed.hostname:
+            return None
+        path = parsed.path
+    elif "\\" not in raw and not re.match(r"^[A-Za-z]:", raw):
+        match = re.fullmatch(r"(?:([^@\s/:]+)@)?([A-Za-z0-9._-]+):(.+)", raw)
+        if match and (match.group(1) is not None or "." in match.group(2)):
+            path = match.group(3)
+
+    if path is None:
+        return None
+
+    cleaned = path.strip("/")
+    if cleaned.endswith(".git"):
+        cleaned = cleaned[:-4].rstrip("/")
+    segments = [seg for seg in cleaned.split("/") if seg]
+    if len(segments) < 2 or any(seg in (".", "..") for seg in segments):
+        return None
+    return "/".join(segments)
 
 
 def has_commit(repo: Path, sha: str) -> bool:
